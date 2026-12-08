@@ -40,8 +40,10 @@ At most one popup per pull request every 30 minutes; what happens meanwhile is t
 
 Paste a repository's web address in Settings. PR Watch reads it:
 
-1. through the site's API, with a token saved in Settings (encrypted for your Windows account with DPAPI), else the sign-in of
-   `gh` (GitHub CLI) or `glab` (GitLab CLI). Tokens: GitHub classic token with `repo`; GitLab personal access token with `api`;
+1. through the site's API, with the first login that works, in this order: a token saved in Settings (encrypted for your Windows
+   account with DPAPI), git's saved login for the host (what `git push` uses, asked with `git credential fill`, never prompting),
+   the sign-in of `gh` (GitHub CLI) or `glab` (GitLab CLI). Git logins that come from SSH keys can't be used, and GitLab's Git
+   Credential Manager login is limited to push and pull, so GitLab usually needs `glab` or a token. Tokens: GitHub classic token with `repo`; GitLab personal access token with `api`;
    Bitbucket: an Atlassian API token (scopes `read:user`, `read:repository`, `write:repository`, `read:pullrequest`,
    `write:pullrequest` for Bitbucket) plus your Atlassian email.
 2. When that fails, the *Access* dialog says why and offers: sign in with `gh`/`glab` (installed with winget if missing), paste a
@@ -80,7 +82,7 @@ the defaults). A release is tagged `v<version>` and carries `PRWatchSetup.exe` a
 Other switches: `PRWatch.exe /poll <url>` prints what one repository reads as (output redirected), `PRWatch.exe /demo <folder>`
 draws the panel with sample data to `panel.png` and `settings.png`.
 
-## Limits (0.0.1)
+## Limits (0.0.2)
 
 - Bitbucket Server / Data Center is not read through its API (Claude can read it).
 - First 50 open pull requests per GitHub repository, 100 per GitLab project.

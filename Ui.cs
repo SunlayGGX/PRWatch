@@ -383,6 +383,7 @@ class MainWindow : Window
         settings = demoSettings ?? App.LoadSettings();
         state = demoState ?? App.LoadState();
         Title = "PR Watch";
+        Topmost = settings.Topmost;
         WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
         Background = Brushes.Transparent;
@@ -498,7 +499,7 @@ class MainWindow : Window
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
         Topmost = true; // comes in front of the window that has the focus
-        Topmost = false;
+        Topmost = settings.Topmost;
     }
 
     void HidePanel()
@@ -997,8 +998,8 @@ class MainWindow : Window
         list.Children.Add(add);
         error.Margin = new Thickness(2, 6, 0, 0);
         list.Children.Add(error);
-        var sites = Ui.Para("GitHub, GitLab (gitlab.com or your own) or Bitbucket Cloud. PR Watch reads them through their API, with your token "
-            + "or your gh / glab sign-in; when it cannot, Claude can read them instead.", Ui.Dim, 11.5);
+        var sites = Ui.Para("GitHub, GitLab (gitlab.com or your own) or Bitbucket Cloud. PR Watch reads them through their API with the login git "
+            + "already uses, else your gh / glab sign-in, else a token you give; when none works, Claude can read them instead.", Ui.Dim, 11.5);
         sites.Margin = new Thickness(2, 8, 0, 8);
         list.Children.Add(sites);
 
@@ -1017,6 +1018,7 @@ class MainWindow : Window
         list.Children.Add(Ui.Para("Claude checks cost tokens, so they only run while you use this PC.", Ui.Dim, 11.5));
 
         list.Children.Add(Ui.Caption("GENERAL"));
+        list.Children.Add(Toggle("Always on top", settings.Topmost, v => { settings.Topmost = v; Topmost = v; }));
         list.Children.Add(Toggle("Start PR Watch when I sign in to Windows", App.StartWithWindows, v => App.StartWithWindows = v));
         var update = new Grid { Margin = new Thickness(2, 8, 2, 4) };
         update.ColumnDefinitions.Add(new ColumnDefinition());
@@ -1146,6 +1148,8 @@ class MainWindow : Window
         content.Children.Add(Ui.Para(reason != null ? "PR Watch could not read it: " + reason + "." : "Now read " + (w.Mode == "claude" ? "by Claude." : "through the " + r.Site + " API."),
             reason != null ? Ui.Yellow : Ui.Sub));
         string cli = Auth.CliName(r);
+        content.Children.Add(Ui.Para("PR Watch tries, in order: a token saved here, git's saved login for " + r.Host + " (what git push uses), "
+            + (cli == null ? "" : "your " + cli + " sign-in, ") + "then asks. Git logins made by SSH keys, or limited to push and pull, cannot read pull requests.", Ui.Dim, 11.5));
         if (cli != null)
         {
             content.Children.Add(Ui.Caption("SIGN IN WITH " + (r.Kind == "github" ? "GITHUB CLI" : "GITLAB CLI")));

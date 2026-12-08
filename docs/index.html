@@ -120,7 +120,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
         <a class="btn primary" href="https://github.com/SunlayGGX/PRWatch/releases/latest/download/PRWatchSetup.exe">Download for Windows</a>
         <a class="btn ghost" href="https://github.com/SunlayGGX/PRWatch">View the source</a>
       </div>
-      <p class="meta"><span class="tag">v0.0.1</span><span>Windows 10 / 11</span><span>Free</span><span>About 200 KB</span><span>Updates itself</span></p>
+      <p class="meta"><span class="tag">v0.0.2</span><span>Windows 10 / 11</span><span>Free</span><span>About 200 KB</span><span>Updates itself</span></p>
     </div>
     <div class="shots" aria-label="Screenshots">
       <img class="back" src="settings.png" alt="PR Watch settings: watched repositories, popups, check intervals">
@@ -178,7 +178,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
   <h2>Access: the API first, Claude when it must</h2>
   <p class="intro">Add a repository by pasting its web address. PR Watch then reads it, in this order:</p>
   <ol class="steps">
-    <li><b>The site's API</b>, free and exact: with your <code>gh</code> or <code>glab</code> sign-in, or a token you paste (GitHub <code>repo</code> scope, GitLab <code>api</code> scope, Bitbucket: an Atlassian API token and your email). Tokens are encrypted for your Windows account.</li>
+    <li><b>The site's API</b>, free and exact: with the login git already uses for <code>git push</code>, else your <code>gh</code> or <code>glab</code> sign-in, else a token you paste (GitHub <code>repo</code> scope, GitLab <code>api</code> scope, Bitbucket: an Atlassian API token and your email). Tokens are encrypted for your Windows account.</li>
     <li>When it cannot, PR Watch tells you why and offers to <b>install and sign in</b> with <code>gh</code> or <code>glab</code> (through winget), or to take a token.</li>
     <li>Still stuck? <b>Claude Code</b> reads it in the background, through your MCP connectors, else <code>gh</code>/<code>glab</code>, else Claude in Chrome. That costs tokens, so it runs every 30 minutes (you choose) and only while you use your PC. If your token may not merge, Claude merges.</li>
   </ol>
@@ -195,7 +195,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
 </div></section>
 
 <div class="wrap"><footer>
-  <span>PR Watch 0.0.1 · by SunlayGGX</span>
+  <span>PR Watch 0.0.2 · by SunlayGGX</span>
   <span><a href="https://github.com/SunlayGGX/PRWatch/releases">Releases</a> · <a href="https://github.com/SunlayGGX/PRWatch/issues">Issues</a></span>
 </footer></div>
 </body>

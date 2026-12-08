@@ -58,7 +58,7 @@ class Settings
     public Dictionary<string, HostAuth> Hosts = new Dictionary<string, HostAuth>();
     public bool Polling = true, Popups = true, NotifyStale = true, NotifyReviews = true, NotifyReplies = true, NotifyUnassigned = true;
     public int ApiMinutes = 15, ClaudeMinutes = 30;
-    public bool Placed;
+    public bool Placed, Topmost;
     public double Left, Top, Width = 480, Height = 700;
     public List<string> Collapsed = new List<string>();
 }
@@ -635,7 +635,7 @@ class BitbucketRepo : Repo
     }
 }
 
-// Tokens: the one saved in settings for the host, else the sign-in of GitHub CLI (gh) or GitLab CLI (glab).
+// Logins: a token saved in settings for the host, git's saved login, the sign-in of GitHub CLI (gh) or GitLab CLI (glab).
 static class Auth
 {
     public static string Protect(string token)
@@ -649,27 +649,58 @@ static class Auth
         catch (Exception) { return null; } // saved by another Windows user or corrupted
     }
 
-    // The Authorization header for r, or null. source says where its token came from.
-    public static string Header(Dictionary<string, HostAuth> hosts, Repo r, out string source)
+    // Every login PR Watch can use for r, as (where it comes from, Authorization header), in this order: the token saved in
+    // Settings, git's saved login (what git push uses: Git Credential Manager or another helper), the gh or glab sign-in.
+    // Lazy: git and the CLIs only run when the logins before them were refused.
+    public static IEnumerable<KeyValuePair<string, string>> Logins(Dictionary<string, HostAuth> hosts, Repo r)
     {
         HostAuth a;
-        string token = null, email = null;
-        source = "saved token";
-        if (hosts.TryGetValue(r.Host, out a) && a.Token != null)
+        string email = null;
+        if (hosts.TryGetValue(r.Host, out a))
         {
-            token = Unprotect(a.Token);
             email = a.Email;
+            string token = a.Token == null ? null : Unprotect(a.Token);
+            if (!string.IsNullOrEmpty(token)) // Bitbucket with an email: an Atlassian API token, which goes with the account email
+                yield return Login("saved token", r.Kind == "bitbucket" && !string.IsNullOrEmpty(email) ? Basic(email, token) : "Bearer " + token);
         }
-        if (string.IsNullOrEmpty(token))
+        string[] git = GitLogin(r.Host);
+        if (git != null)
         {
-            string cli = CliName(r);
-            source = cli + " sign-in";
-            token = cli == null ? null : CliToken(r);
+            yield return Login(GitSource, "Bearer " + git[1]); // GitHub and GitLab tokens, Bitbucket OAuth
+            if (r.Kind == "bitbucket") // also username + app password, or email + API token
+            {
+                if (!string.IsNullOrEmpty(git[0])) yield return Login(GitSource, Basic(git[0], git[1]));
+                if (!string.IsNullOrEmpty(email)) yield return Login(GitSource, Basic(email, git[1]));
+            }
         }
-        if (string.IsNullOrEmpty(token)) return null;
-        if (r.Kind == "bitbucket" && !string.IsNullOrEmpty(email)) // Atlassian API token: basic auth with the account email
-            return "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(email + ":" + token));
-        return "Bearer " + token;
+        string cli = CliName(r), cliToken = cli == null ? null : CliToken(r);
+        if (cliToken != null) yield return Login(cli + " sign-in", "Bearer " + cliToken);
+    }
+
+    public const string GitSource = "git's saved login";
+    static KeyValuePair<string, string> Login(string source, string header) { return new KeyValuePair<string, string>(source, header); }
+    static string Basic(string user, string secret) { return "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(user + ":" + secret)); }
+
+    // Why a site refused a login, in words.
+    public static string Why(ApiException e)
+    {
+        if (e.Status == 401) return "expired or revoked";
+        if (e.Message.Contains("scope")) return "its scopes do not allow reading pull requests";
+        return e.Message;
+    }
+
+    // Asks git for the username and password it would push to host with, without ever prompting. null: it has none.
+    static string[] GitLogin(string host)
+    {
+        string exe = Cli.Find("git");
+        if (exe == null) return null;
+        string user = null, password = null;
+        foreach (string line in Cli.Run(exe, "credential fill", 20, "protocol=https\nhost=" + host + "\n\n").Split('\n'))
+        {
+            if (line.StartsWith("username=")) user = line.Substring(9).Trim();
+            if (line.StartsWith("password=")) password = line.Substring(9).Trim();
+        }
+        return string.IsNullOrEmpty(password) ? null : new[] { user, password };
     }
 
     public static string CliName(Repo r) { return r.Kind == "github" ? "gh" : r.Kind == "gitlab" ? "glab" : null; }
@@ -678,7 +709,8 @@ static class Auth
     {
         string exe = Cli.Find(CliName(r));
         if (exe == null) return null;
-        string token = Cli.Run(exe, (r.Kind == "github" ? "auth token -h " : "config get token -h ") + r.Host, 15);
+        if (r.Kind == "gitlab") Cli.Run(exe, "api --hostname " + r.Host + " user", 15); // glab renews its 2-hour OAuth token on use
+        string token = Cli.Run(exe, (r.Kind == "github" ? "auth token --hostname " : "config get token --host ") + r.Host, 15);
         return token.Length > 0 && !token.Contains(" ") && !token.Contains("\n") ? token : null;
     }
 
@@ -718,20 +750,23 @@ static class Cli
         return null;
     }
 
-    // Hidden run; its output, or "" when it fails or hangs.
-    public static string Run(string exe, string args, int seconds)
+    // Hidden run that never prompts; its output, or "" when it fails or hangs. input: written to its standard input.
+    public static string Run(string exe, string args, int seconds, string input = null)
     {
         var psi = new ProcessStartInfo(exe, args)
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8
+            RedirectStandardInput = input != null, StandardOutputEncoding = Encoding.UTF8
         };
+        psi.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0";
+        psi.EnvironmentVariables["GCM_INTERACTIVE"] = "never"; // Git Credential Manager: no sign-in window
         try
         {
             using (Process p = Process.Start(psi))
             {
                 Task<string> output = p.StandardOutput.ReadToEndAsync();
                 p.StandardError.ReadToEndAsync();
+                if (input != null) using (var w = new StreamWriter(p.StandardInput.BaseStream, new UTF8Encoding(false))) w.Write(input);
                 if (!p.WaitForExit(seconds * 1000))
                 {
                     try { p.Kill(); }
@@ -761,7 +796,7 @@ static class Cli
             exe = Find(name);
             if (exe == null) return;
         }
-        Visible(exe, (r.Kind == "github" ? "auth login --web -h " : "auth login -h ") + r.Host);
+        Visible(exe, "auth login " + (r.Kind == "github" ? "--web " : "") + "--hostname " + r.Host);
     }
 }
 
@@ -898,16 +933,31 @@ static class Poller
                 result.Open = Claude.Poll(r, before, result.Closed);
                 return result;
             }
-            string header = Auth.Header(hosts, r, out source);
-            if (header == null)
+            string me = null;
+            var refused = new List<string>(); // one reason per source
+            foreach (var login in Auth.Logins(hosts, r))
+            {
+                r.Api = new Api(login.Value);
+                try
+                {
+                    me = r.Me();
+                    source = login.Key;
+                    break;
+                }
+                catch (ApiException e)
+                {
+                    if (!e.NeedsAccess) throw;
+                    if (!refused.Any(x => x.StartsWith(login.Key + ":"))) refused.Add(login.Key + ": " + Auth.Why(e));
+                }
+            }
+            if (source == null)
             {
                 result.NeedsAccess = true;
                 string cli = Auth.CliName(r);
-                result.Note = "no token for " + r.Host + (cli == null ? "" : ": none saved, and " + cli + " gives none (not installed or not signed in)");
+                result.Note = refused.Count > 0 ? r.Site + " refused every login PR Watch found (" + string.Join("; ", refused) + ")"
+                    : "no login for " + r.Host + ": none saved in PR Watch, none in git" + (cli == null ? "" : ", none from " + cli);
                 return result;
             }
-            r.Api = new Api(header);
-            string me = r.Me();
             List<Pr> open = r.Open(me);
             foreach (Pr p in before)
                 if (!open.Any(o => o.Number == p.Number))
@@ -934,12 +984,11 @@ static class Merger
         Repo r = Repo.Parse(p.Watch);
         if (w == null || w.Mode != "claude")
         {
-            string source, header = Auth.Header(hosts, r, out source);
-            if (header != null)
+            foreach (var login in Auth.Logins(hosts, r))
             {
-                r.Api = new Api(header);
+                r.Api = new Api(login.Value);
                 try { return r.Merge(p, dependents) ?? "Merged " + p.Repo + " " + p.Ref() + " into " + p.Target + "."; }
-                catch (ApiException e) { if (!e.NeedsAccess) throw; } // this token may not merge: Claude tries
+                catch (ApiException e) { if (!e.NeedsAccess) throw; } // the merge itself was refused, nothing changed: next login, then Claude
             }
         }
         Claude.Merge(r, p, dependents);
