@@ -81,7 +81,11 @@ token never grants more than your account has: merging also needs your account t
   - `write:pullrequest:bitbucket`: merge and retarget
 - Enter it in PR Watch with the email of your Atlassian account: Bitbucket's API takes the two together.
 
-Checks run every 15 minutes through the API (Settings; *Check automatically* turns them off; the refresh button checks now).
+Checks run every 15 minutes through the API (Settings; *Check automatically* turns them off). *Refresh now* in the footer, the
+refresh button in the header, F5 or the tray menu's *Check now* check every repository at once.
+
+Closing the window asks whether to quit or keep PR Watch running in the background (tray icon, checks and popups go on). Only
+one PR Watch runs at a time: starting it again brings the running one forward instead.
 
 ## Files
 
@@ -111,7 +115,7 @@ the defaults). A release is tagged `v<version>` and carries `PRWatchSetup.exe` a
 Other switches: `PRWatch.exe /poll <url>` prints what one repository reads as (output redirected), `PRWatch.exe /demo <folder>`
 draws the panel with sample data to `panel.png` and `settings.png`.
 
-## Limits (0.0.3)
+## Limits (0.0.4)
 
 - Bitbucket Server / Data Center is not read through its API (Claude can read it).
 - First 50 open pull requests per GitHub repository, 100 per GitLab project.

@@ -33,7 +33,8 @@ static class Program
         var show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\PRWatch.Show");
         if (!App.TakeSingle(args.Contains("/restart")))
         {
-            show.Set(); // already running: it comes forward
+            AllowSetForegroundWindow(-1); // ASFW_ANY: Windows lets only the launched process take the foreground; pass that on
+            show.Set(); // already running, maybe hidden in the tray: it comes forward
             return 0;
         }
         try { File.Delete(App.Exe + ".old"); } // left by an update; locked while the old copy was closing
@@ -51,6 +52,8 @@ static class Program
         app.Run();
         return 0;
     }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int processId);
 
     // "PRWatch.exe /poll <url>": reads one repository as the app would and prints the result (for checks; output redirected).
     static int PollCommand(string url)
@@ -406,7 +409,7 @@ class MainWindow : Window
     readonly DispatcherTimer timer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
     readonly List<Watch> queued = new List<Watch>();
     readonly List<Action> queuedDone = new List<Action>();
-    bool showSettings, busy, quitting, updating, menuOpen;
+    bool showSettings, busy, quitting, updating, menuOpen, asking;
     Pr balloonPr;
     TextBox addBox;
 
@@ -454,13 +457,13 @@ class MainWindow : Window
         spinner = Ui.Glyph("", 12, Ui.Sub);
         spinner.RenderTransformOrigin = new Point(0.5, 0.5);
         spinner.RenderTransform = new RotateTransform();
-        var refresh = IconButton("", "Check now", delegate { Poll(settings.Watches.ToList(), null); });
+        var refresh = IconButton("", "Refresh now (F5)", delegate { Poll(settings.Watches.ToList(), null); });
         refresh.Content = spinner;
         gear = IconButton("", "Settings", delegate { showSettings = !showSettings; Render(); });
         tools.Children.Add(refresh);
         tools.Children.Add(gear);
         tools.Children.Add(IconButton("", "Minimize", delegate { WindowState = WindowState.Minimized; }));
-        tools.Children.Add(IconButton("", "Close (PR Watch keeps watching from the tray)", HidePanel));
+        tools.Children.Add(IconButton("", "Close", AskClose));
         header.Children.Add(tools);
         DockPanel.SetDock(header, Dock.Top);
         dock.Children.Add(header);
@@ -471,13 +474,19 @@ class MainWindow : Window
         var bottom = new Grid { Height = 32, Margin = new Thickness(16, 0, 16, 0) };
         bottom.ColumnDefinitions.Add(new ColumnDefinition());
         bottom.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bottom.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         footer = Ui.T("", 11.5, Ui.Sub);
         footer.TextTrimming = TextTrimming.CharacterEllipsis;
         footer.Cursor = Cursors.Hand;
         footer.MouseLeftButtonUp += delegate { if (state.NeedAccess.Count > 0) { showSettings = true; Render(); } };
         bottom.Children.Add(footer);
+        var refreshNow = new Button { Style = (Style)FindResource("Link"), Content = "Refresh now", FontSize = 11.5, Margin = new Thickness(10, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center, ToolTip = "Check every repository now (F5)" };
+        refreshNow.Click += delegate { Poll(settings.Watches.ToList(), null); };
+        Grid.SetColumn(refreshNow, 1);
+        bottom.Children.Add(refreshNow);
+        PreviewKeyDown += (s, e) => { if (e.Key == Key.F5) Poll(settings.Watches.ToList(), null); };
         var version = Ui.T("v" + BuildInfo.Version, 11, Ui.Dim);
-        Grid.SetColumn(version, 1);
+        Grid.SetColumn(version, 2);
         bottom.Children.Add(version);
         DockPanel.SetDock(bottom, Dock.Bottom);
         dock.Children.Add(bottom);
@@ -545,10 +554,23 @@ class MainWindow : Window
     {
         if (!quitting)
         {
-            e.Cancel = true; // Alt+F4 hides; Quit is in the tray menu
-            HidePanel();
+            e.Cancel = true; // Alt+F4 or the taskbar: asked like the close button, once this closing is over
+            Dispatcher.BeginInvoke(new Action(AskClose));
         }
         base.OnClosing(e);
+    }
+
+    // The close button: quit, or keep watching from the tray.
+    void AskClose()
+    {
+        if (!IsVisible || asking) return;
+        asking = true;
+        int choice = Dialog.Ask(this, "Close PR Watch?", "PR Watch can keep running in the background: its icon stays in the tray (the ^ next "
+            + "to the clock), it keeps checking your pull requests and pops up when one needs you. Starting PR Watch again brings this window back.",
+            "Keep in background", "Quit", "Cancel");
+        asking = false;
+        if (choice == 0) HidePanel();
+        else if (choice == 1) Quit();
     }
 
     void SavePlacement()
