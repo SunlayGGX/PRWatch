@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PR Watch: know which pull request needs you</title>
+<meta name="description" content="A Windows tray app that watches your GitHub, GitLab and Bitbucket pull requests: the ones you wrote, the ones you review, the ones nobody reviews. Popups when one needs you, one-click merge.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="PR Watch">
+<meta property="og:description" content="Know which pull request needs you. GitHub, GitLab and Bitbucket, from the Windows tray.">
+<meta property="og:url" content="https://sunlayggx.github.io/PRWatch/">
+<meta property="og:image" content="https://sunlayggx.github.io/PRWatch/panel.png">
+<meta name="theme-color" content="#0d1117">
+<link rel="icon" href="icon.png">
+<style>
+:root {
+  --bg: #0d1117; --raised: #161b22; --hover: #1f2630; --line: #21262d; --border: #30363d;
+  --text: #e6edf3; --soft: #b6c0ca; --sub: #8b949e; --accent: #d97757; --accent-hi: #e38b6e; --on-accent: #1c1c1c;
+  --green: #3fb950; --yellow: #d29922; --red: #f85149; --white: #f0f6fc; --purple: #a371f7;
+  --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --mono: "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, Menlo, monospace;
+}
+* { box-sizing: border-box; }
+html { color-scheme: dark; scroll-behavior: smooth; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 var(--sans); -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+body::before { content: ""; position: fixed; inset: 0; z-index: -2; pointer-events: none;
+  background: radial-gradient(56rem 36rem at 12% -8%, rgba(63, 185, 80, .13), transparent 62%),
+              radial-gradient(44rem 30rem at 105% 8%, rgba(217, 119, 87, .10), transparent 60%); }
+body::after { content: ""; position: absolute; inset: 0 0 auto; height: 900px; z-index: -1; pointer-events: none;
+  background-image: radial-gradient(rgba(230, 237, 243, .07) 1px, transparent 1px); background-size: 26px 26px;
+  -webkit-mask-image: linear-gradient(#000, transparent); mask-image: linear-gradient(#000, transparent); }
+a { color: inherit; }
+.wrap { width: min(1160px, 100% - 48px); margin: 0 auto; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+.gh { width: 1.1em; height: 1.1em; fill: currentColor; flex: none; }
+
+.nav { display: flex; align-items: center; justify-content: space-between; padding: 22px 0; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; text-decoration: none; }
+.brand img { width: 30px; height: 30px; }
+.nav-links { display: flex; align-items: center; gap: 22px; font-size: .95rem; }
+.nav-links a { color: var(--soft); text-decoration: none; display: inline-flex; align-items: center; gap: 8px; }
+.nav-links a:hover { color: var(--text); }
+
+.hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .9fr); gap: 56px; align-items: center; padding: 40px 0 90px; }
+.eyebrow { margin: 0; font-size: .74rem; font-weight: 600; letter-spacing: .38em; color: var(--green); }
+h1 { font-size: clamp(2.5rem, 5.2vw, 4rem); line-height: 1.04; letter-spacing: -.035em; margin: .45em 0 .4em; font-weight: 700; }
+h1 .hl { color: var(--green); white-space: nowrap; }
+.lede { font-size: 1.15rem; color: var(--soft); max-width: 33em; margin: 0 0 2em; }
+.lede strong { color: var(--text); font-weight: 600; }
+.cta { display: flex; flex-wrap: wrap; gap: 12px; }
+.btn { display: inline-flex; align-items: center; gap: .6em; padding: .82em 1.35em; border-radius: 10px; font-weight: 600; text-decoration: none; transition: transform .15s, background .15s, box-shadow .15s; }
+.primary { background: var(--accent); color: var(--on-accent); box-shadow: 0 10px 34px -10px rgba(217, 119, 87, .75), inset 0 1px 0 rgba(255, 255, 255, .25); }
+.primary:hover { background: var(--accent-hi); transform: translateY(-1px); }
+.ghost { color: var(--text); background: rgba(22, 27, 34, .7); border: 1px solid var(--border); }
+.ghost:hover { background: var(--raised); transform: translateY(-1px); }
+.meta { margin: 1.3em 0 0; font-size: .86rem; color: var(--sub); display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.meta span + span::before { content: "·"; margin-right: 14px; color: var(--border); }
+.meta .tag { color: var(--accent); font-family: var(--mono); }
+
+.shots { position: relative; height: 640px; }
+.shots img { position: absolute; width: 330px; border-radius: 14px; filter: drop-shadow(0 30px 50px rgba(0, 0, 0, .6)); }
+.shots .front { right: 40px; top: 0; z-index: 2; }
+.shots .back { right: 250px; top: 60px; opacity: .55; transform: rotate(-4deg) scale(.92); }
+
+section { padding: 70px 0; border-top: 1px solid var(--line); }
+h2 { font-size: clamp(1.7rem, 3vw, 2.3rem); letter-spacing: -.025em; margin: 0 0 .3em; }
+.intro { color: var(--soft); max-width: 46em; margin: 0 0 2.2em; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+.card { background: var(--raised); border: 1px solid var(--line); border-radius: 14px; padding: 22px 22px 18px; }
+.card h3 { margin: 0 0 .4em; font-size: 1.05rem; display: flex; align-items: center; gap: 10px; }
+.card p { margin: 0; color: var(--sub); font-size: .95rem; }
+.card code, p code, li code { font-family: var(--mono); font-size: .86em; background: var(--hover); padding: .1em .4em; border-radius: 5px; color: var(--soft); }
+
+.dot { width: 14px; height: 14px; border-radius: 50%; flex: none; display: inline-grid; place-items: center; }
+.dot.green { background: var(--green); }
+.dot.yellow { background: var(--yellow); }
+.dot.red { background: var(--red); }
+.dot.white { background: var(--white); }
+.dot.core::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--yellow); }
+.dot.blink { box-shadow: 0 0 12px var(--green); animation: blink 1.4s ease-in-out infinite; }
+@keyframes blink { 50% { opacity: .2; } }
+@media (prefers-reduced-motion: reduce) { .dot.blink { animation: none; } }
+.legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; }
+.legend ul { list-style: none; margin: 0; padding: 0; }
+.legend li { display: flex; gap: 14px; align-items: baseline; padding: 10px 0; border-bottom: 1px solid var(--line); color: var(--soft); }
+.legend li:last-child { border-bottom: 0; }
+.legend li .dot { transform: translateY(2px); }
+.legend b { color: var(--text); font-weight: 600; }
+
+.steps { counter-reset: step; list-style: none; padding: 0; margin: 0; display: grid; gap: 12px; max-width: 52em; }
+.steps li { counter-increment: step; background: var(--raised); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px 16px 58px; position: relative; color: var(--soft); }
+.steps li::before { content: counter(step); position: absolute; left: 18px; top: 15px; width: 26px; height: 26px; border-radius: 50%; background: var(--hover); color: var(--text); display: grid; place-items: center; font-size: .85rem; font-weight: 600; }
+.steps b { color: var(--text); }
+
+footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--sub); font-size: .9rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+@media (max-width: 900px) { .hero { grid-template-columns: 1fr; } .shots { height: 560px; } .shots .back { display: none; } .shots .front { left: 50%; right: auto; transform: translateX(-50%); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav class="nav">
+    <a class="brand" href="#"><img src="icon.png" alt="">PR Watch</a>
+    <div class="nav-links">
+      <a href="#groups">Groups</a>
+      <a href="#icons">Icons</a>
+      <a href="#popups">Popups</a>
+      <a href="#access">Access</a>
+      <a href="https://github.com/SunlayGGX/PRWatch"><svg class="gh" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <div>
+      <p class="eyebrow">PULL REQUESTS, AT A GLANCE</p>
+      <h1>Know which PR <span class="hl">needs you</span>.</h1>
+      <p class="lede">PR Watch sits in the Windows tray and watches your <strong>GitHub, GitLab and Bitbucket</strong> repositories.
+        It sorts the pull requests <strong>you wrote</strong>, the ones <strong>you review</strong> and the ones <strong>nobody reviews</strong> yet,
+        tells you their state with one dot, and pops up when one needs you. Approved and green? Right-click, merge.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/SunlayGGX/PRWatch/releases/latest/download/PRWatchSetup.exe">Download for Windows</a>
+        <a class="btn ghost" href="https://github.com/SunlayGGX/PRWatch">View the source</a>
+      </div>
+      <p class="meta"><span class="tag">v0.0.1</span><span>Windows 10 / 11</span><span>Free</span><span>About 200 KB</span><span>Updates itself</span></p>
+    </div>
+    <div class="shots" aria-label="Screenshots">
+      <img class="back" src="settings.png" alt="PR Watch settings: watched repositories, popups, check intervals">
+      <img class="front" src="panel.png" alt="PR Watch panel: Author, Assigned, Unassigned and Closed groups of pull requests">
+    </div>
+  </header>
+</div>
+
+<section id="groups"><div class="wrap">
+  <h2>Four groups, one glance</h2>
+  <p class="intro">Each pull request shows its title, repository and number, its branch and target, how long it has been open, and its unresolved comments. Click one: PR Watch brings forward the browser tab already showing it, or opens a new one.</p>
+  <div class="grid">
+    <div class="card"><h3>Author</h3><p>What you wrote, ready-to-merge first. The dot says whether reviewers approved, asked for changes, or have not looked yet.</p></div>
+    <div class="card"><h3>Assigned</h3><p>What you review. White until you approve, comment or request changes; white again when the author answers you.</p></div>
+    <div class="card"><h3>Unassigned</h3><p>Open pull requests with no reviewer yet, oldest first. A plain list, no dots.</p></div>
+    <div class="card"><h3>Closed</h3><p>Merged or declined since PR Watch last looked: greyed out with the result. Clear them, or they go by themselves after a day.</p></div>
+  </div>
+</div></section>
+
+<section id="icons"><div class="wrap">
+  <h2>Every dot means something</h2>
+  <p class="intro">Hover a dot in the app for the reason, such as "approved, but checks are still running".</p>
+  <div class="legend">
+    <div class="card"><h3>Pull requests you wrote</h3><ul>
+      <li><span class="dot green blink"></span><span><b>Blinking green:</b> approved, checks passed, no conflict. Ready to merge: right-click, <i>Merge to target branch</i>.</span></li>
+      <li><span class="dot green core"></span><span><b>Green with a yellow core:</b> approved, but checks are running or failed, or there are conflicts.</span></li>
+      <li><span class="dot yellow"></span><span><b>Yellow:</b> not ready yet, no review so far.</span></li>
+      <li><span class="dot red"></span><span><b>Red:</b> changes requested.</span></li>
+    </ul></div>
+    <div class="card"><h3>Pull requests you review</h3><ul>
+      <li><span class="dot white"></span><span><b>White:</b> waiting for your review.</span></li>
+      <li><span class="dot green"></span><span><b>Green:</b> you reviewed it: approved, commented or requested changes.</span></li>
+    </ul></div>
+  </div>
+</div></section>
+
+<section id="popups"><div class="wrap">
+  <h2>Popups that matter, not noise</h2>
+  <p class="intro">Each one can be switched off in the settings, and there is a master switch for all Windows popups. One pull request pops up at most once every 30 minutes; what happens meanwhile waits for the next one.</p>
+  <div class="grid">
+    <div class="card"><h3>Gone quiet</h3><p>A pull request you wrote or review had no activity for 30 minutes.</p></div>
+    <div class="card"><h3>Reviewed</h3><p>Someone commented on your pull request, approved it, or requested changes.</p></div>
+    <div class="card"><h3>Answered</h3><p>The author replied to your review comment.</p></div>
+    <div class="card"><h3>Nobody on it</h3><p>Someone else's pull request still has no reviewer after 1 hour, 4 hours, then 1 day.</p></div>
+  </div>
+</div></section>
+
+<section id="merge"><div class="wrap">
+  <h2>Approved and green? Merge from the tray</h2>
+  <p class="intro">Right-click a blinking pull request and pick <i>Merge to target branch</i>. After you confirm, PR Watch merges it with the repository's merge method,
+    points the pull requests built on its branch at the target (Bitbucket would otherwise decline them), and deletes the branch, unless it lives in a fork.</p>
+</div></section>
+
+<section id="access"><div class="wrap">
+  <h2>Access: the API first, Claude when it must</h2>
+  <p class="intro">Add a repository by pasting its web address. PR Watch then reads it, in this order:</p>
+  <ol class="steps">
+    <li><b>The site's API</b>, free and exact: with your <code>gh</code> or <code>glab</code> sign-in, or a token you paste (GitHub <code>repo</code> scope, GitLab <code>api</code> scope, Bitbucket: an Atlassian API token and your email). Tokens are encrypted for your Windows account.</li>
+    <li>When it cannot, PR Watch tells you why and offers to <b>install and sign in</b> with <code>gh</code> or <code>glab</code> (through winget), or to take a token.</li>
+    <li>Still stuck? <b>Claude Code</b> reads it in the background, through your MCP connectors, else <code>gh</code>/<code>glab</code>, else Claude in Chrome. That costs tokens, so it runs every 30 minutes (you choose) and only while you use your PC. If your token may not merge, Claude merges.</li>
+  </ol>
+</div></section>
+
+<section id="install"><div class="wrap">
+  <h2>Install it and forget it</h2>
+  <div class="grid">
+    <div class="card"><h3>A real installer</h3><p>Pick the folder, a desktop shortcut, start at sign-in, and optionally GitHub CLI and GitLab CLI. Removable from Windows' Apps list.</p></div>
+    <div class="card"><h3>Updates itself</h3><p>It checks GitHub releases every few hours and installs the new version on its own. <i>Check for update</i> does it now.</p></div>
+    <div class="card"><h3>Picks up where it stopped</h3><p>Its state file keeps every pull request and what you were told, so a restart shows the last state at once and catches up.</p></div>
+    <div class="card"><h3>Only one</h3><p>Starting it again just brings the running one forward. It checks every 15 minutes, or never: your call.</p></div>
+  </div>
+</div></section>
+
+<div class="wrap"><footer>
+  <span>PR Watch 0.0.1 · by SunlayGGX</span>
+  <span><a href="https://github.com/SunlayGGX/PRWatch/releases">Releases</a> · <a href="https://github.com/SunlayGGX/PRWatch/issues">Issues</a></span>
+</footer></div>
+</body>
+</html>

@@ -1,0 +1,1270 @@
+// PR Watch's windows (WPF, built in code; the control styles are XAML parsed at start), its tray icon and its entry point.
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
+using System.Windows.Shell;
+using System.Windows.Threading;
+using Ellipse = System.Windows.Shapes.Ellipse;
+using Forms = System.Windows.Forms;
+
+static class Program
+{
+    [STAThread]
+    static int Main(string[] args)
+    {
+        if (args.Contains("/selftest")) return SelfTest.Run();
+        if (args.Length == 2 && args[0] == "/poll") return PollCommand(args[1]);
+        if (args.Length == 2 && args[0] == "/demo") return Demo.Render(args[1]);
+        var show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\PRWatch.Show");
+        if (!App.TakeSingle(args.Contains("/restart")))
+        {
+            show.Set(); // already running: it comes forward
+            return 0;
+        }
+        try { File.Delete(App.Exe + ".old"); } // left by an update; locked while the old copy was closing
+        catch (Exception) { }
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown, Resources = Ui.Resources() };
+        app.DispatcherUnhandledException += (s, e) =>
+        {
+            try { File.AppendAllText(Path.Combine(App.Home, "errors.log"), DateTime.Now.ToString("s") + " " + e.Exception + "\r\n\r\n"); }
+            catch (Exception) { }
+            e.Handled = true; // logged; PR Watch keeps watching
+        };
+        var main = new MainWindow(args.Contains("/tray"));
+        app.SessionEnding += delegate { main.Quit(); };
+        new Thread(() => { while (show.WaitOne()) main.Dispatcher.BeginInvoke(new Action(main.ShowPanel)); }) { IsBackground = true }.Start();
+        app.Run();
+        return 0;
+    }
+
+    // "PRWatch.exe /poll <url>": reads one repository as the app would and prints the result (for checks; output redirected).
+    static int PollCommand(string url)
+    {
+        Settings s = App.LoadSettings();
+        PollResult r = Poller.Fetch(s.Hosts, new Watch { Url = Repo.Parse(url).Url, Mode = s.Watches.Where(w => w.Url == Repo.Parse(url).Url).Select(w => w.Mode).FirstOrDefault() ?? "api" }, new List<Pr>());
+        Console.Out.Write(J.Write(new Dictionary<string, object> { { "note", r.Note }, { "open", r.Open } }));
+        Console.Out.Flush();
+        return r.Note == null ? 0 : 1;
+    }
+}
+
+static class Ui
+{
+    public static readonly SolidColorBrush Card = Hex("#161B22"), CardHover = Hex("#1C2330"), Rule = Hex("#262C36"), Edge = Hex("#30363D"),
+        Text = Hex("#E6EDF3"), Sub = Hex("#8B949E"), Dim = Hex("#6E7681"), Accent = Hex("#D97757"), Green = Hex("#3FB950"), Yellow = Hex("#D29922"),
+        Red = Hex("#F85149"), White = Hex("#F0F6FC"), Purple = Hex("#A371F7"), Blue = Hex("#58A6FF"), PillBack = Hex("#21262D");
+    public static readonly FontFamily Icons = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), Mono = new FontFamily("Cascadia Mono, Consolas");
+
+    public static Color Col(string hex) { return (Color)ColorConverter.ConvertFromString(hex); }
+    public static SolidColorBrush Hex(string hex)
+    {
+        var b = new SolidColorBrush(Col(hex));
+        b.Freeze();
+        return b;
+    }
+
+    public static Stream Resource(string name) { return Assembly.GetExecutingAssembly().GetManifestResourceStream(name); }
+
+    public static ImageSource Image(string name)
+    {
+        using (Stream s = Resource(name)) return s == null ? null : BitmapFrame.Create(s, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+    }
+
+    public static System.Drawing.Icon TrayIcon()
+    {
+        using (Stream s = Resource("icon32.png"))
+        {
+            if (s == null) return System.Drawing.SystemIcons.Application;
+            using (var bitmap = new System.Drawing.Bitmap(s)) return System.Drawing.Icon.FromHandle(bitmap.GetHicon());
+        }
+    }
+
+    public static TextBlock T(string text, double size, Brush color, bool strong = false)
+    {
+        return new TextBlock { Text = text, FontSize = size, Foreground = color, FontWeight = strong ? FontWeights.SemiBold : FontWeights.Normal, VerticalAlignment = VerticalAlignment.Center };
+    }
+
+    public static TextBlock Para(string text, Brush color = null, double size = 13)
+    {
+        return new TextBlock { Text = text, FontSize = size, Foreground = color ?? Text, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
+    }
+
+    public static TextBlock Glyph(string glyph, double size, Brush color)
+    {
+        return new TextBlock { Text = glyph, FontFamily = Icons, FontSize = size, Foreground = color, VerticalAlignment = VerticalAlignment.Center };
+    }
+
+    public static string Spaced(string text) { return string.Join(" ", text.ToCharArray()); }
+
+    public static TextBlock Caption(string text)
+    {
+        var t = T(Spaced(text), 11, Sub, true);
+        t.Margin = new Thickness(2, 16, 0, 8);
+        return t;
+    }
+
+    public static Border Pill(string text, Brush fore, Brush back, FontFamily font = null)
+    {
+        var t = T(text, 11, fore);
+        if (font != null) t.FontFamily = font;
+        t.TextTrimming = TextTrimming.CharacterEllipsis;
+        return new Border { Background = back, CornerRadius = new CornerRadius(4), Padding = new Thickness(6, 1, 6, 2), Child = t, VerticalAlignment = VerticalAlignment.Center };
+    }
+
+    // Rounded dark panel with a soft shadow; the shadow is a sibling, so the text stays crisp.
+    public static Grid Frame(UIElement content)
+    {
+        var shadow = new Border
+        {
+            Margin = new Thickness(10), CornerRadius = new CornerRadius(12), Background = Hex("#0B0F14"),
+            Effect = new DropShadowEffect { BlurRadius = 18, ShadowDepth = 2, Opacity = 0.55, Color = Colors.Black }
+        };
+        var panel = new Border
+        {
+            Margin = new Thickness(10), CornerRadius = new CornerRadius(12), BorderBrush = Rule, BorderThickness = new Thickness(1),
+            Background = new LinearGradientBrush(Col("#131922"), Col("#0B0F14"), 90), Child = content, ClipToBounds = true
+        };
+        var g = new Grid();
+        g.Children.Add(shadow);
+        g.Children.Add(panel);
+        return g;
+    }
+
+    // Control styles: dark buttons, toggle switches, text boxes, menus, tooltips and a thin scroll bar.
+    public static ResourceDictionary Resources() { return (ResourceDictionary)XamlReader.Parse(Styles); }
+
+    const string Styles = @"<ResourceDictionary xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
+  <Style TargetType='Button'>
+    <Setter Property='Foreground' Value='#E6EDF3'/>
+    <Setter Property='Background' Value='#21262D'/>
+    <Setter Property='BorderBrush' Value='#30363D'/>
+    <Setter Property='BorderThickness' Value='1'/>
+    <Setter Property='Padding' Value='14,6'/>
+    <Setter Property='FontSize' Value='13'/>
+    <Setter Property='Cursor' Value='Hand'/>
+    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
+    <Setter Property='Template'><Setter.Value>
+      <ControlTemplate TargetType='Button'>
+        <Grid>
+          <Border Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}' CornerRadius='6'/>
+          <Border x:Name='Hover' CornerRadius='6' Background='#16FFFFFF' Visibility='Collapsed'/>
+          <ContentPresenter Margin='{TemplateBinding Padding}' HorizontalAlignment='Center' VerticalAlignment='Center'/>
+        </Grid>
+        <ControlTemplate.Triggers>
+          <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Hover' Property='Visibility' Value='Visible'/></Trigger>
+          <Trigger Property='IsPressed' Value='True'><Setter TargetName='Hover' Property='Background' Value='#2CFFFFFF'/></Trigger>
+          <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='0.45'/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate>
+    </Setter.Value></Setter>
+  </Style>
+  <Style x:Key='Primary' TargetType='Button' BasedOn='{StaticResource {x:Type Button}}'>
+    <Setter Property='Background' Value='#D97757'/>
+    <Setter Property='BorderBrush' Value='#D97757'/>
+    <Setter Property='Foreground' Value='#1C1C1C'/>
+    <Setter Property='FontWeight' Value='SemiBold'/>
+  </Style>
+  <Style x:Key='IconButton' TargetType='Button' BasedOn='{StaticResource {x:Type Button}}'>
+    <Setter Property='Background' Value='Transparent'/>
+    <Setter Property='BorderBrush' Value='Transparent'/>
+    <Setter Property='Foreground' Value='#8B949E'/>
+    <Setter Property='FontFamily' Value='Segoe Fluent Icons, Segoe MDL2 Assets'/>
+    <Setter Property='FontSize' Value='12'/>
+    <Setter Property='Padding' Value='0'/>
+    <Setter Property='Width' Value='30'/>
+    <Setter Property='Height' Value='30'/>
+  </Style>
+  <Style x:Key='Link' TargetType='Button'>
+    <Setter Property='Foreground' Value='#58A6FF'/>
+    <Setter Property='FontSize' Value='12'/>
+    <Setter Property='Cursor' Value='Hand'/>
+    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
+    <Setter Property='Template'><Setter.Value>
+      <ControlTemplate TargetType='Button'>
+        <ContentPresenter x:Name='C' VerticalAlignment='Center'/>
+        <ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'><Setter TargetName='C' Property='Opacity' Value='0.75'/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate>
+    </Setter.Value></Setter>
+  </Style>
+  <Style x:Key='Toggle' TargetType='CheckBox'>
+    <Setter Property='Cursor' Value='Hand'/>
+    <Setter Property='Foreground' Value='#E6EDF3'/>
+    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
+    <Setter Property='Template'><Setter.Value>
+      <ControlTemplate TargetType='CheckBox'>
+        <Grid Background='Transparent'>
+          <Grid.ColumnDefinitions><ColumnDefinition Width='*'/><ColumnDefinition Width='Auto'/></Grid.ColumnDefinitions>
+          <ContentPresenter VerticalAlignment='Center' Margin='0,0,14,0'/>
+          <Border x:Name='Track' Grid.Column='1' Width='34' Height='18' CornerRadius='9' Background='#30363D' VerticalAlignment='Center'>
+            <Ellipse x:Name='Knob' Width='12' Height='12' Fill='#8B949E' HorizontalAlignment='Left' Margin='3,0'/>
+          </Border>
+        </Grid>
+        <ControlTemplate.Triggers>
+          <Trigger Property='IsChecked' Value='True'>
+            <Setter TargetName='Track' Property='Background' Value='#238636'/>
+            <Setter TargetName='Knob' Property='Fill' Value='#FFFFFF'/>
+            <Setter TargetName='Knob' Property='HorizontalAlignment' Value='Right'/>
+          </Trigger>
+          <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='0.4'/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate>
+    </Setter.Value></Setter>
+  </Style>
+  <Style TargetType='TextBox'>
+    <Setter Property='Background' Value='#0D1117'/>
+    <Setter Property='Foreground' Value='#E6EDF3'/>
+    <Setter Property='CaretBrush' Value='#E6EDF3'/>
+    <Setter Property='SelectionBrush' Value='#D97757'/>
+    <Setter Property='BorderBrush' Value='#30363D'/>
+    <Setter Property='BorderThickness' Value='1'/>
+    <Setter Property='Padding' Value='8,6'/>
+    <Setter Property='FontSize' Value='13'/>
+    <Setter Property='Template'><Setter.Value>
+      <ControlTemplate TargetType='TextBox'>
+        <Border x:Name='B' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}' CornerRadius='6'>
+          <ScrollViewer x:Name='PART_ContentHost' Margin='{TemplateBinding Padding}' VerticalAlignment='Center'/>
+        </Border>
+        <ControlTemplate.Triggers><Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='B' Property='BorderBrush' Value='#D97757'/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate>
+    </Setter.Value></Setter>
+  </Style>
+  <Style TargetType='PasswordBox'>
+    <Setter Property='Background' Value='#0D1117'/>
+    <Setter Property='Foreground' Value='#E6EDF3'/>
+    <Setter Property='CaretBrush' Value='#E6EDF3'/>
+    <Setter Property='SelectionBrush' Value='#D97757'/>
+    <Setter Property='BorderBrush' Value='#30363D'/>
+    <Setter Property='BorderThickness' Value='1'/>
+    <Setter Property='Padding' Value='8,6'/>
+    <Setter Property='FontSize' Value='13'/>
+    <Setter Property='Template'><Setter.Value>
+      <ControlTemplate TargetType='PasswordBox'>
+        <Border x:Name='B' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}' CornerRadius='6'>
+          <ScrollViewer x:Name='PART_ContentHost' Margin='{TemplateBinding Padding}' VerticalAlignment='Center'/>
+        </Border>
+        <ControlTemplate.Triggers><Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='B' Property='BorderBrush' Value='#D97757'/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate>
+    </Setter.Value></Setter>
+  </Style>
+  <Style TargetType='ContextMenu'>
+    <Setter Property='Foreground' Value='#E6EDF3'/>
+    <Setter Property='FontSize' Value='13'/>
+    <Setter Property='Template'><Setter.Value>
+      <ControlTemplate TargetType='ContextMenu'>
+        <Border Background='#1C2128' BorderBrush='#30363D' BorderThickness='1' CornerRadius='8' Padding='4'><ItemsPresenter/></Border>
+      </ControlTemplate>
+    </Setter.Value></Setter>
+  </Style>
+  <Style TargetType='MenuItem'>
+    <Setter Property='Foreground' Value='#E6EDF3'/>
+    <Setter Property='Cursor' Value='Hand'/>
+    <Setter Property='Template'><Setter.Value>
+      <ControlTemplate TargetType='MenuItem'>
+        <Border x:Name='B' Background='Transparent' CornerRadius='5' Padding='12,7'><ContentPresenter ContentSource='Header'/></Border>
+        <ControlTemplate.Triggers><Trigger Property='IsHighlighted' Value='True'><Setter TargetName='B' Property='Background' Value='#2D333B'/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate>
+    </Setter.Value></Setter>
+  </Style>
+  <Style TargetType='ToolTip'>
+    <Setter Property='Foreground' Value='#E6EDF3'/>
+    <Setter Property='FontSize' Value='12'/>
+    <Setter Property='Template'><Setter.Value>
+      <ControlTemplate TargetType='ToolTip'>
+        <Border Background='#1C2128' BorderBrush='#30363D' BorderThickness='1' CornerRadius='6' Padding='8,5' MaxWidth='340'>
+          <ContentPresenter><ContentPresenter.Resources><Style TargetType='TextBlock'><Setter Property='TextWrapping' Value='Wrap'/></Style></ContentPresenter.Resources></ContentPresenter>
+        </Border>
+      </ControlTemplate>
+    </Setter.Value></Setter>
+  </Style>
+  <Style TargetType='ScrollBar'>
+    <Setter Property='Width' Value='8'/>
+    <Setter Property='MinWidth' Value='8'/>
+    <Setter Property='Background' Value='Transparent'/>
+    <Setter Property='Template'><Setter.Value>
+      <ControlTemplate TargetType='ScrollBar'>
+        <Track x:Name='PART_Track' IsDirectionReversed='True'>
+          <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType='Thumb'><Border CornerRadius='3' Background='#33FFFFFF' Margin='2,0'/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+        </Track>
+      </ControlTemplate>
+    </Setter.Value></Setter>
+  </Style>
+</ResourceDictionary>";
+}
+
+// A small modal window in PR Watch's look. Choice: the index of the button pressed, -1 when closed otherwise.
+class Dialog : Window
+{
+    public int Choice = -1;
+    public readonly List<Button> Buttons = new List<Button>();
+
+    public Dialog(Window owner, string title, UIElement content, params string[] buttons)
+    {
+        Title = title;
+        WindowStyle = WindowStyle.None;
+        AllowsTransparency = true;
+        Background = Brushes.Transparent;
+        ResizeMode = ResizeMode.NoResize;
+        SizeToContent = SizeToContent.Height;
+        Width = 480;
+        FontFamily = new FontFamily("Segoe UI");
+        Foreground = Ui.Text;
+        Topmost = true;
+        UseLayoutRounding = true;
+        Icon = Ui.Image("icon32.png");
+        if (owner != null && owner.IsVisible)
+        {
+            Owner = owner;
+            WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        }
+        else WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        var stack = new StackPanel { Margin = new Thickness(22, 18, 22, 18) };
+        var head = Ui.T(title, 16, Ui.Text, true);
+        head.Margin = new Thickness(0, 0, 0, 12);
+        head.TextWrapping = TextWrapping.Wrap;
+        stack.Children.Add(head);
+        stack.Children.Add(content);
+        var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 18, 0, 0) };
+        for (int i = 0; i < buttons.Length; i++)
+        {
+            int n = i;
+            var b = new Button { Content = buttons[i], Margin = new Thickness(8, 0, 0, 0), MinWidth = 84 };
+            if (i == 0) b.Style = (Style)Application.Current.FindResource("Primary");
+            b.Click += delegate { Choice = n; Close(); };
+            Buttons.Add(b);
+            row.Children.Add(b);
+        }
+        stack.Children.Add(row);
+        Content = Ui.Frame(stack);
+        MouseLeftButtonDown += delegate { DragMove(); };
+        KeyDown += (s, e) => { if (e.Key == Key.Escape) Close(); };
+    }
+
+    public static int Ask(Window owner, string title, string text, params string[] buttons)
+    {
+        var d = new Dialog(owner, title, Ui.Para(text), buttons);
+        d.ShowDialog();
+        return d.Choice;
+    }
+}
+
+class MainWindow : Window
+{
+    readonly Settings settings;
+    readonly State state;
+    readonly Forms.NotifyIcon tray; // null in a demo
+    readonly StackPanel list = new StackPanel();
+    readonly TextBlock footer, heading, spinner;
+    readonly Button gear;
+    readonly DispatcherTimer timer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
+    readonly List<Watch> queued = new List<Watch>();
+    readonly List<Action> queuedDone = new List<Action>();
+    bool showSettings, busy, quitting, updating, menuOpen;
+    Pr balloonPr;
+    TextBox addBox;
+
+    // demo: given data, nothing read, polled, saved or shown (see Demo).
+    public MainWindow(bool hidden, Settings demoSettings = null, State demoState = null)
+    {
+        settings = demoSettings ?? App.LoadSettings();
+        state = demoState ?? App.LoadState();
+        Title = "PR Watch";
+        WindowStyle = WindowStyle.None;
+        AllowsTransparency = true;
+        Background = Brushes.Transparent;
+        ResizeMode = ResizeMode.CanResize;
+        MinWidth = 380;
+        MinHeight = 320;
+        Width = Math.Max(MinWidth, settings.Width);
+        Height = Math.Max(MinHeight, settings.Height);
+        FontFamily = new FontFamily("Segoe UI");
+        Foreground = Ui.Text;
+        UseLayoutRounding = true;
+        Icon = Ui.Image("icon32.png");
+        WindowChrome.SetWindowChrome(this, new WindowChrome { CaptionHeight = 0, ResizeBorderThickness = new Thickness(8), GlassFrameThickness = new Thickness(0) });
+        Rect screen = new Rect(SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop, SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight);
+        if (settings.Placed && screen.Contains(new Point(settings.Left + 40, settings.Top + 20)))
+        {
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            Left = settings.Left;
+            Top = settings.Top;
+        }
+        else WindowStartupLocation = WindowStartupLocation.CenterScreen;
+
+        var dock = new DockPanel();
+        var header = new Grid { Height = 50, Background = Brushes.Transparent, Margin = new Thickness(14, 0, 8, 0) };
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        header.ColumnDefinitions.Add(new ColumnDefinition());
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        header.MouseLeftButtonDown += (s, e) => { if (e.ClickCount == 1) DragMove(); };
+        header.Children.Add(new Image { Source = Ui.Image("icon256.png"), Width = 22, Height = 22, Margin = new Thickness(0, 0, 10, 0) });
+        heading = Ui.T("", 12, Ui.Text, true);
+        Grid.SetColumn(heading, 1);
+        header.Children.Add(heading);
+        var tools = new StackPanel { Orientation = Orientation.Horizontal };
+        Grid.SetColumn(tools, 2);
+        spinner = Ui.Glyph("", 12, Ui.Sub);
+        spinner.RenderTransformOrigin = new Point(0.5, 0.5);
+        spinner.RenderTransform = new RotateTransform();
+        var refresh = IconButton("", "Check now", delegate { Poll(settings.Watches.ToList(), null); });
+        refresh.Content = spinner;
+        gear = IconButton("", "Settings", delegate { showSettings = !showSettings; Render(); });
+        tools.Children.Add(refresh);
+        tools.Children.Add(gear);
+        tools.Children.Add(IconButton("", "Minimize", delegate { WindowState = WindowState.Minimized; }));
+        tools.Children.Add(IconButton("", "Close (PR Watch keeps watching from the tray)", HidePanel));
+        header.Children.Add(tools);
+        DockPanel.SetDock(header, Dock.Top);
+        dock.Children.Add(header);
+        var rule = new Border { Height = 1, Background = Ui.Rule };
+        DockPanel.SetDock(rule, Dock.Top);
+        dock.Children.Add(rule);
+
+        var bottom = new Grid { Height = 32, Margin = new Thickness(16, 0, 16, 0) };
+        bottom.ColumnDefinitions.Add(new ColumnDefinition());
+        bottom.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        footer = Ui.T("", 11.5, Ui.Sub);
+        footer.TextTrimming = TextTrimming.CharacterEllipsis;
+        footer.Cursor = Cursors.Hand;
+        footer.MouseLeftButtonUp += delegate { if (state.NeedAccess.Count > 0) { showSettings = true; Render(); } };
+        bottom.Children.Add(footer);
+        var version = Ui.T("v" + BuildInfo.Version, 11, Ui.Dim);
+        Grid.SetColumn(version, 1);
+        bottom.Children.Add(version);
+        DockPanel.SetDock(bottom, Dock.Bottom);
+        dock.Children.Add(bottom);
+        var rule2 = new Border { Height = 1, Background = Ui.Rule };
+        DockPanel.SetDock(rule2, Dock.Bottom);
+        dock.Children.Add(rule2);
+
+        list.Margin = new Thickness(14, 6, 10, 12);
+        dock.Children.Add(new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled });
+        Content = Ui.Frame(dock);
+        if (demoSettings != null)
+        {
+            Render();
+            return;
+        }
+
+        tray = new Forms.NotifyIcon { Icon = Ui.TrayIcon(), Text = "PR Watch", Visible = true };
+        tray.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) { if (IsVisible && IsActive) HidePanel(); else ShowPanel(); } };
+        tray.BalloonTipClicked += delegate { if (balloonPr != null) OpenPr(balloonPr); else ShowPanel(); };
+        var menu = new Forms.ContextMenuStrip();
+        menu.Items.Add("Open PR Watch", null, delegate { ShowPanel(); });
+        menu.Items.Add("Check now", null, delegate { Poll(settings.Watches.ToList(), null); });
+        menu.Items.Add("Settings", null, delegate { showSettings = true; Render(); ShowPanel(); });
+        menu.Items.Add(new Forms.ToolStripSeparator());
+        menu.Items.Add("Quit", null, delegate { Quit(); });
+        tray.ContextMenuStrip = menu;
+
+        timer.Tick += delegate { Tick(); };
+        timer.Start();
+        Render();
+        if (!hidden) Show();
+        // Catch up at start: the last state is on screen already, the API (free) is read now, Claude when due.
+        Dispatcher.BeginInvoke(new Action(() => { if (settings.Polling) PollDue(true); Evaluate(); }), DispatcherPriority.ApplicationIdle);
+    }
+
+    public void ShowSettingsPage(bool on)
+    {
+        showSettings = on;
+        Render();
+    }
+
+    Button IconButton(string glyph, string tip, Action click)
+    {
+        var b = new Button { Style = (Style)FindResource("IconButton"), Content = glyph, ToolTip = tip };
+        b.Click += delegate { click(); };
+        return b;
+    }
+
+    public void ShowPanel()
+    {
+        Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        Topmost = true; // comes in front of the window that has the focus
+        Topmost = false;
+    }
+
+    void HidePanel()
+    {
+        SavePlacement();
+        Hide();
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (!quitting)
+        {
+            e.Cancel = true; // Alt+F4 hides; Quit is in the tray menu
+            HidePanel();
+        }
+        base.OnClosing(e);
+    }
+
+    void SavePlacement()
+    {
+        if (WindowState != WindowState.Normal || !IsVisible) return;
+        settings.Placed = true;
+        settings.Left = Left;
+        settings.Top = Top;
+        settings.Width = ActualWidth;
+        settings.Height = ActualHeight;
+        App.SaveSettings(settings);
+    }
+
+    public void Quit()
+    {
+        if (quitting) return;
+        SavePlacement();
+        App.SaveState(state);
+        quitting = true;
+        tray.Visible = false;
+        tray.Dispose();
+        Application.Current.Shutdown();
+    }
+
+    void Restart()
+    {
+        bool visible = IsVisible;
+        Quit();
+        App.ReleaseSingle();
+        Process.Start(App.Exe, "/restart" + (visible ? "" : " /tray"));
+    }
+
+    // Every minute: popups due, automatic checks due, update check, ages on screen.
+    void Tick()
+    {
+        Evaluate();
+        if (settings.Polling) PollDue(false);
+        if (DateTime.UtcNow - state.LastUpdateCheck > TimeSpan.FromHours(6)) CheckForUpdate(false);
+        if (!showSettings && !busy && !menuOpen) Render();
+        else UpdateFooter();
+    }
+
+    TimeSpan Interval(Watch w) { return TimeSpan.FromMinutes(Math.Max(1, w.Mode == "claude" ? settings.ClaudeMinutes : settings.ApiMinutes)); }
+
+    DateTime LastPoll(Watch w)
+    {
+        DateTime last;
+        return state.LastPoll.TryGetValue(w.Url, out last) ? last : DateTime.MinValue;
+    }
+
+    void PollDue(bool start)
+    {
+        DateTime now = DateTime.UtcNow;
+        bool present = App.Idle() < TimeSpan.FromMinutes(5);
+        var due = settings.Watches.Where(w =>
+        {
+            if (w.Mode == "claude") return present && now - LastPoll(w) >= Interval(w); // Claude costs: only while the user is at the PC
+            return start || now - LastPoll(w) >= Interval(w);
+        }).ToList();
+        if (due.Count > 0) Poll(due, null);
+    }
+
+    // Reads the repositories in the background, then shows and tells what changed. done runs after, on this thread.
+    void Poll(List<Watch> watches, Action done)
+    {
+        if (watches.Count == 0) { if (done != null) done(); return; }
+        if (busy)
+        {
+            queued.AddRange(watches.Where(w => !queued.Contains(w)));
+            if (done != null) queuedDone.Add(done);
+            return;
+        }
+        busy = true;
+        Spin(true);
+        UpdateFooter();
+        var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
+        var jobs = watches.Distinct().Select(w =>
+        {
+            List<Pr> before = state.Open.Where(p => p.Watch == w.Url && p.Group() != null).ToList();
+            return Task.Run(() => Poller.Fetch(hosts, w, before));
+        }).ToArray();
+        Task.WhenAll(jobs).ContinueWith(t =>
+        {
+            var blocked = new List<PollResult>();
+            foreach (Task<PollResult> job in jobs)
+            {
+                PollResult r = job.Result;
+                if (!settings.Watches.Contains(r.Watch)) continue; // removed meanwhile
+                if (r.NeedsAccess && !state.NeedAccess.Contains(r.Watch.Url)) blocked.Add(r);
+                Apply(r);
+            }
+            App.SaveState(state);
+            busy = false;
+            Spin(false);
+            Render();
+            Evaluate();
+            if (blocked.Count > 0 && done == null && settings.Popups)
+                Popup("PR Watch needs access", string.Join("\n", blocked.Select(r => Repo.Parse(r.Watch.Url).Slug + ": " + r.Note)) + "\nOpen its settings to fix it.", null);
+            if (done != null) done();
+            if (queued.Count > 0)
+            {
+                var next = queued.ToList();
+                var after = queuedDone.ToList();
+                queued.Clear();
+                queuedDone.Clear();
+                Poll(next, after.Count == 0 ? null : (Action)(() => { foreach (Action a in after) a(); }));
+            }
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    void Apply(PollResult r)
+    {
+        string url = r.Watch.Url;
+        DateTime now = DateTime.UtcNow;
+        state.LastPoll[url] = now; // the attempt counts, so a failing repository is not retried every minute
+        if (r.Note != null) state.Notes[url] = r.Note;
+        else state.Notes.Remove(url);
+        state.NeedAccess.Remove(url);
+        if (r.NeedsAccess) state.NeedAccess.Add(url);
+        if (r.Open == null) return; // nothing read: the last known PRs stay
+        var before = state.Open.Where(p => p.Watch == url).ToDictionary(p => p.Number);
+        foreach (Pr p in r.Open)
+        {
+            Pr old;
+            if (before.TryGetValue(p.Number, out old)) Notify.Carry(old, p);
+            else Notify.Seed(p, now);
+        }
+        foreach (Pr old in before.Values)
+        {
+            string end;
+            if (r.Open.Any(p => p.Number == old.Number) || old.Group() == null || !r.Closed.TryGetValue(old.Number, out end) || end == "open") continue;
+            old.State = end;
+            old.ClosedAt = now;
+            state.Closed.RemoveAll(c => c.Key == old.Key);
+            state.Closed.Add(old);
+        }
+        state.Open.RemoveAll(p => p.Watch == url);
+        state.Open.AddRange(r.Open);
+    }
+
+    // Popups due now; closed PRs older than a day go.
+    void Evaluate()
+    {
+        DateTime now = DateTime.UtcNow;
+        var said = new List<KeyValuePair<Pr, string>>();
+        foreach (Pr p in state.Open)
+        {
+            string message = Notify.Check(p, settings, now);
+            if (message != null) said.Add(new KeyValuePair<Pr, string>(p, message));
+        }
+        state.Closed.RemoveAll(p => now - p.ClosedAt > TimeSpan.FromDays(1));
+        App.SaveState(state);
+        if (said.Count == 0 || !settings.Popups) return;
+        Pr only = said.Count == 1 ? said[0].Key : null;
+        Popup(only != null ? only.Title : said.Count + " pull requests need you",
+            string.Join("\n", said.Take(4).Select(x => x.Key.Repo + " " + x.Key.Ref() + ": " + x.Value)) + (said.Count > 4 ? "\n…" : ""), only);
+    }
+
+    void Popup(string title, string text, Pr p)
+    {
+        balloonPr = p;
+        tray.ShowBalloonTip(10000, Cut(title, 63), Cut(text, 250), Forms.ToolTipIcon.None);
+    }
+
+    static string Cut(string s, int max) { return s.Length <= max ? s : s.Substring(0, max - 1) + "…"; }
+
+    void Spin(bool on)
+    {
+        var rotate = (RotateTransform)spinner.RenderTransform;
+        if (on) rotate.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(0, 360, TimeSpan.FromSeconds(1)) { RepeatBehavior = RepeatBehavior.Forever });
+        else rotate.BeginAnimation(RotateTransform.AngleProperty, null);
+        spinner.Foreground = on ? Ui.Accent : Ui.Sub;
+    }
+
+    void UpdateFooter()
+    {
+        footer.Foreground = Ui.Sub;
+        if (busy) { footer.Text = "Checking…"; return; }
+        int blocked = settings.Watches.Count(w => state.NeedAccess.Contains(w.Url));
+        if (blocked > 0)
+        {
+            footer.Text = "⚠ " + blocked + (blocked == 1 ? " repository needs" : " repositories need") + " access: click to fix";
+            footer.Foreground = Ui.Yellow;
+            return;
+        }
+        if (settings.Watches.Count == 0) { footer.Text = "No repository watched yet"; return; }
+        DateTime now = DateTime.UtcNow, last = settings.Watches.Max(w => LastPoll(w));
+        string text = last == DateTime.MinValue ? "Not checked yet" : "Checked " + Look.Age(now - last) + " ago";
+        if (!settings.Polling) text += " · automatic checks off";
+        else
+        {
+            DateTime next = settings.Watches.Min(w => LastPoll(w) == DateTime.MinValue ? now : LastPoll(w) + Interval(w));
+            text += " · next in " + Look.Age(next > now ? next - now : TimeSpan.Zero);
+        }
+        footer.Text = text;
+        int ready = state.Open.Count(p => Look.Icon(p) == "ready"), review = state.Open.Count(p => Look.Icon(p) == "pending");
+        if (tray != null) tray.Text = Cut("PR Watch" + (ready > 0 ? " · " + ready + " to merge" : "") + (review > 0 ? " · " + review + " to review" : ""), 63);
+    }
+
+    void Render()
+    {
+        heading.Text = Ui.Spaced(showSettings ? "SETTINGS" : "PR WATCH");
+        gear.Content = showSettings ? "" : "";
+        gear.ToolTip = showSettings ? "Back to the pull requests" : "Settings";
+        list.Children.Clear();
+        UpdateFooter();
+        if (showSettings) { BuildSettings(); return; }
+        if (settings.Watches.Count == 0) { BuildEmpty(); return; }
+        var open = state.Open.Where(p => p.State == "open").ToList();
+        AddGroup("author", "Author", open.Where(p => p.Group() == "author").OrderBy(p => Array.IndexOf(new[] { "ready", "changes", "approved", "waiting" }, Look.Icon(p))).ThenBy(p => p.Created));
+        AddGroup("assigned", "Assigned", open.Where(p => p.Group() == "assigned").OrderBy(p => Look.Icon(p) == "pending" ? 0 : 1).ThenBy(p => p.Created));
+        AddGroup("unassigned", "Unassigned", open.Where(p => p.Group() == "unassigned").OrderBy(p => p.Created));
+        AddGroup("closed", "Closed", state.Closed.OrderByDescending(p => p.ClosedAt));
+    }
+
+    void BuildEmpty()
+    {
+        var box = new StackPanel { Margin = new Thickness(10, 60, 10, 0), HorizontalAlignment = HorizontalAlignment.Center };
+        var image = new Image { Source = Ui.Image("icon256.png"), Width = 64, Height = 64, Opacity = 0.9, Margin = new Thickness(0, 0, 0, 16) };
+        box.Children.Add(image);
+        var title = Ui.T("Watch a repository", 17, Ui.Text, true);
+        title.HorizontalAlignment = HorizontalAlignment.Center;
+        box.Children.Add(title);
+        var text = Ui.Para("Add the web address of a GitHub, GitLab or Bitbucket repository. PR Watch sorts the pull requests you wrote, "
+            + "the ones you review and the ones nobody reviews yet.", Ui.Sub);
+        text.TextAlignment = TextAlignment.Center;
+        text.MaxWidth = 320;
+        text.Margin = new Thickness(0, 8, 0, 18);
+        box.Children.Add(text);
+        var add = new Button { Content = "Add a repository", Style = (Style)FindResource("Primary"), HorizontalAlignment = HorizontalAlignment.Center };
+        add.Click += delegate { showSettings = true; Render(); if (addBox != null) addBox.Focus(); };
+        box.Children.Add(add);
+        list.Children.Add(box);
+    }
+
+    void AddGroup(string key, string name, IEnumerable<Pr> items)
+    {
+        List<Pr> prs = items.ToList();
+        bool collapsed = settings.Collapsed.Contains(key);
+        var head = new Grid { Margin = new Thickness(2, list.Children.Count == 0 ? 8 : 16, 2, 8), Background = Brushes.Transparent, Cursor = Cursors.Hand };
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        head.ColumnDefinitions.Add(new ColumnDefinition());
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var chevron = Ui.Glyph(collapsed ? "" : "", 9, Ui.Sub);
+        chevron.Margin = new Thickness(0, 0, 8, 0);
+        head.Children.Add(chevron);
+        var label = Ui.T(Ui.Spaced(name.ToUpperInvariant()), 11, Ui.Sub, true);
+        Grid.SetColumn(label, 1);
+        head.Children.Add(label);
+        var count = Ui.Pill(prs.Count.ToString(), prs.Count > 0 ? Ui.Text : Ui.Dim, Ui.PillBack);
+        count.CornerRadius = new CornerRadius(9);
+        count.Margin = new Thickness(8, 0, 0, 0);
+        Grid.SetColumn(count, 2);
+        head.Children.Add(count);
+        if (key == "closed" && prs.Count > 0)
+        {
+            var clear = new Button { Style = (Style)FindResource("Link"), Content = "Clear all", ToolTip = "Closed pull requests also go by themselves after a day" };
+            clear.Click += delegate { state.Closed.Clear(); App.SaveState(state); Render(); };
+            Grid.SetColumn(clear, 4);
+            head.Children.Add(clear);
+        }
+        head.MouseLeftButtonUp += delegate
+        {
+            if (collapsed) settings.Collapsed.Remove(key); else settings.Collapsed.Add(key);
+            App.SaveSettings(settings);
+            Render();
+        };
+        list.Children.Add(head);
+        if (collapsed) return;
+        if (prs.Count == 0)
+        {
+            var none = Ui.T(key == "closed" ? "Merged and declined pull requests show here for a day." : "Nothing here.", 12, Ui.Dim);
+            none.Margin = new Thickness(20, 0, 0, 2);
+            list.Children.Add(none);
+            return;
+        }
+        foreach (Pr p in prs) list.Children.Add(Row(p));
+    }
+
+    UIElement Row(Pr p)
+    {
+        bool closed = p.State != "open";
+        string icon = Look.Icon(p);
+        DateTime now = DateTime.UtcNow;
+        var card = new Border
+        {
+            CornerRadius = new CornerRadius(8), Background = Ui.Card, BorderBrush = Ui.Rule, BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 9, 8, 9), Margin = new Thickness(0, 0, 0, 6), Cursor = Cursors.Hand, Opacity = closed ? 0.5 : 1
+        };
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        if (icon != null)
+        {
+            FrameworkElement dot = StateIcon(icon, p);
+            dot.Margin = new Thickness(0, 3, 12, 0);
+            dot.VerticalAlignment = VerticalAlignment.Top;
+            grid.Children.Add(dot);
+        }
+        var text = new StackPanel();
+        Grid.SetColumn(text, 1);
+        var title = Ui.T(p.Title, 13.5, closed ? Ui.Sub : Ui.Text, true);
+        title.TextTrimming = TextTrimming.CharacterEllipsis;
+        title.ToolTip = p.Title + "\n" + p.Url;
+        text.Children.Add(title);
+        var meta = new WrapPanel { Margin = new Thickness(0, 5, 0, 0) };
+        Action<UIElement> add = e => { ((FrameworkElement)e).Margin = new Thickness(0, 0, 8, 2); meta.Children.Add(e); };
+        add(Ui.T(p.Repo + " " + p.Ref(), 11.5, Ui.Sub));
+        var branches = new StackPanel { Orientation = Orientation.Horizontal };
+        branches.Children.Add(Branch(p.Source));
+        branches.Children.Add(new TextBlock { Text = "→", Foreground = Ui.Dim, FontSize = 12, Margin = new Thickness(5, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center });
+        branches.Children.Add(Branch(p.Target));
+        add(branches);
+        if (closed)
+        {
+            add(Ui.Pill(p.State == "merged" ? "Merged" : "Declined", Ui.White, p.State == "merged" ? Ui.Hex("#6E40C9") : Ui.Hex("#8B2C2C")));
+            add(Ui.T(Look.Age(now - p.ClosedAt) + " ago", 11.5, Ui.Dim));
+        }
+        else
+        {
+            add(Meta("", Look.Age(now - p.Created), Ui.Sub, "Open for " + Look.Age(now - p.Created)));
+            add(Meta("", p.Unresolved.ToString(), p.Unresolved > 0 ? Ui.Yellow : Ui.Dim, p.Unresolved + " unresolved comment" + (p.Unresolved == 1 ? "" : "s")));
+            if (p.Draft) add(Ui.Pill("Draft", Ui.Sub, Ui.PillBack));
+        }
+        text.Children.Add(meta);
+        grid.Children.Add(text);
+        if (closed)
+        {
+            var remove = IconButton("", "Remove", delegate { state.Closed.Remove(p); App.SaveState(state); Render(); });
+            remove.VerticalAlignment = VerticalAlignment.Top;
+            Grid.SetColumn(remove, 2);
+            grid.Children.Add(remove);
+        }
+        card.Child = grid;
+        card.MouseEnter += delegate { card.Background = Ui.CardHover; };
+        card.MouseLeave += delegate { card.Background = Ui.Card; };
+        card.MouseLeftButtonUp += delegate { OpenPr(p); };
+        if (icon == "ready")
+        {
+            var menu = new ContextMenu();
+            var merge = new MenuItem { Header = "Merge to target branch" };
+            merge.Click += delegate { Merge(p); };
+            menu.Items.Add(merge);
+            menu.Opened += delegate { menuOpen = true; };
+            menu.Closed += delegate { menuOpen = false; };
+            card.ContextMenu = menu;
+        }
+        return card;
+    }
+
+    static UIElement Branch(string name)
+    {
+        var pill = Ui.Pill(name ?? "?", Ui.Hex("#9DA7B3"), Ui.Hex("#1F2630"), Ui.Mono);
+        pill.MaxWidth = 170;
+        pill.ToolTip = name;
+        return pill;
+    }
+
+    static UIElement Meta(string glyph, string text, Brush color, string tip)
+    {
+        var s = new StackPanel { Orientation = Orientation.Horizontal, ToolTip = tip, Background = Brushes.Transparent };
+        var g = Ui.Glyph(glyph, 10.5, color);
+        g.Margin = new Thickness(0, 1, 4, 0);
+        s.Children.Add(g);
+        s.Children.Add(Ui.T(text, 11.5, color));
+        return s;
+    }
+
+    // Author: green blinking (ready), green with a yellow core (approved, not ready), yellow (no review), red (changes).
+    // Reviewer: white (your review is awaited), green (reviewed).
+    static FrameworkElement StateIcon(string icon, Pr p)
+    {
+        var g = new Grid { Width = 14, Height = 14, ToolTip = Look.Explain(icon, p), Background = Brushes.Transparent };
+        Brush fill = icon == "waiting" ? Ui.Yellow : icon == "changes" ? Ui.Red : icon == "pending" ? Ui.White : Ui.Green;
+        var dot = new Ellipse { Fill = fill };
+        g.Children.Add(dot);
+        if (icon == "approved") g.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = Ui.Yellow });
+        if (icon == "ready")
+        {
+            dot.Effect = new DropShadowEffect { Color = Ui.Green.Color, BlurRadius = 12, ShadowDepth = 0, Opacity = 0.9 };
+            dot.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0.2, TimeSpan.FromSeconds(0.7)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever });
+        }
+        return g;
+    }
+
+    void OpenPr(Pr p)
+    {
+        Task.Run(() => Browser.Open(p)).ContinueWith(t =>
+        {
+            if (t.IsFaulted) footer.Text = "Could not open " + p.Url + ": " + t.Exception.InnerException.Message;
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    void Merge(Pr p)
+    {
+        var dependents = state.Open.Where(o => o.Watch == p.Watch && o.Target == p.Source && o.Key != p.Key && o.State == "open").ToList();
+        string text = "Merge “" + p.Title + "” (" + p.Repo + " " + p.Ref() + ") into " + p.Target + "?\n\nBranch " + p.Source
+            + (p.SameRepo ? " is deleted after the merge." : " lives in a fork and is kept.")
+            + (dependents.Count == 0 ? "" : "\n" + string.Join(", ", dependents.Select(d => d.Ref())) + (dependents.Count == 1 ? " targets" : " target")
+                + " that branch and will target " + p.Target + ".");
+        if (Dialog.Ask(this, "Merge to target branch", text, "Merge", "Cancel") != 0) return;
+        footer.Text = "Merging " + p.Repo + " " + p.Ref() + "…";
+        Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
+        var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
+        Task.Run(() => Merger.Run(hosts, w, p, dependents)).ContinueWith(t =>
+        {
+            if (t.IsFaulted)
+            {
+                Dialog.Ask(this, "Merge failed", p.Repo + " " + p.Ref() + " was not merged: " + t.Exception.InnerException.Message, "OK");
+                UpdateFooter();
+                return;
+            }
+            footer.Text = t.Result;
+            if (t.Result.StartsWith("Merged, but")) Dialog.Ask(this, "Merged", t.Result, "OK");
+            if (w != null) Poll(new List<Watch> { w }, null);
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    void CheckForUpdate(bool manual)
+    {
+        if (updating) return;
+        updating = true;
+        state.LastUpdateCheck = DateTime.UtcNow;
+        if (manual) footer.Text = "Checking for update…";
+        Task.Run(() =>
+        {
+            string note;
+            Updater.Found found = Updater.Check(out note);
+            if (found != null) Updater.Install(found);
+            return found != null ? null : note ?? "PR Watch " + BuildInfo.Version + " is up to date.";
+        }).ContinueWith(t =>
+        {
+            updating = false;
+            if (t.IsFaulted) { if (manual) Dialog.Ask(this, "Check for update", "Update failed: " + t.Exception.InnerException.Message, "OK"); return; }
+            if (t.Result == null) { Restart(); return; } // updated: the new copy takes over
+            if (manual) footer.Text = t.Result;
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    // ---- Settings ----
+
+    void BuildSettings()
+    {
+        list.Children.Add(Ui.Caption("REPOSITORIES"));
+        foreach (Watch w in settings.Watches) list.Children.Add(WatchRow(w));
+        var add = new Grid { Margin = new Thickness(0, 4, 0, 0) };
+        add.ColumnDefinitions.Add(new ColumnDefinition());
+        add.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        // A poll ending re-renders this page: what is being typed survives it.
+        string typed = addBox == null ? "" : addBox.Text;
+        bool typing = addBox != null && addBox.IsKeyboardFocused;
+        addBox = new TextBox();
+        var hint = Ui.T("https://github.com/owner/repo", 13, Ui.Dim);
+        hint.Margin = new Thickness(10, 0, 0, 0);
+        hint.IsHitTestVisible = false;
+        addBox.TextChanged += delegate { hint.Visibility = addBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed; };
+        addBox.Text = typed;
+        addBox.CaretIndex = typed.Length;
+        if (typing) Dispatcher.BeginInvoke(new Action(() => addBox.Focus()), DispatcherPriority.Input);
+        var error = Ui.Para("", Ui.Red, 12);
+        error.Visibility = Visibility.Collapsed;
+        Action submit = () =>
+        {
+            string problem = AddWatch(addBox.Text);
+            error.Text = problem ?? "";
+            error.Visibility = problem == null ? Visibility.Collapsed : Visibility.Visible;
+        };
+        addBox.KeyDown += (s, e) => { if (e.Key == Key.Enter) submit(); };
+        var box = new Grid();
+        box.Children.Add(addBox);
+        box.Children.Add(hint);
+        add.Children.Add(box);
+        var addButton = new Button { Content = "Add", Style = (Style)FindResource("Primary"), Margin = new Thickness(8, 0, 0, 0) };
+        addButton.Click += delegate { submit(); };
+        Grid.SetColumn(addButton, 1);
+        add.Children.Add(addButton);
+        list.Children.Add(add);
+        error.Margin = new Thickness(2, 6, 0, 0);
+        list.Children.Add(error);
+        var sites = Ui.Para("GitHub, GitLab (gitlab.com or your own) or Bitbucket Cloud. PR Watch reads them through their API, with your token "
+            + "or your gh / glab sign-in; when it cannot, Claude can read them instead.", Ui.Dim, 11.5);
+        sites.Margin = new Thickness(2, 8, 0, 8);
+        list.Children.Add(sites);
+
+        list.Children.Add(Ui.Caption("POPUPS"));
+        list.Children.Add(Toggle("Windows popups", settings.Popups, v => { settings.Popups = v; Render(); }));
+        list.Children.Add(Toggle("A pull request of mine, or one I review, had no activity for 30 minutes", settings.NotifyStale, v => settings.NotifyStale = v, settings.Popups, 1));
+        list.Children.Add(Toggle("Someone commented, approved or requested changes on my pull request", settings.NotifyReviews, v => settings.NotifyReviews = v, settings.Popups, 1));
+        list.Children.Add(Toggle("The author replied to my review", settings.NotifyReplies, v => settings.NotifyReplies = v, settings.Popups, 1));
+        list.Children.Add(Toggle("Someone else's pull request has no reviewer after 1 hour, 4 hours, 1 day", settings.NotifyUnassigned, v => settings.NotifyUnassigned = v, settings.Popups, 1));
+        list.Children.Add(Ui.Para("At most one popup per pull request every 30 minutes.", Ui.Dim, 11.5));
+
+        list.Children.Add(Ui.Caption("CHECKS"));
+        list.Children.Add(Toggle("Check automatically", settings.Polling, v => { settings.Polling = v; Render(); }));
+        list.Children.Add(Minutes("Through the API, every", settings.ApiMinutes, v => settings.ApiMinutes = v));
+        list.Children.Add(Minutes("Through Claude, every", settings.ClaudeMinutes, v => settings.ClaudeMinutes = v));
+        list.Children.Add(Ui.Para("Claude checks cost tokens, so they only run while you use this PC.", Ui.Dim, 11.5));
+
+        list.Children.Add(Ui.Caption("GENERAL"));
+        list.Children.Add(Toggle("Start PR Watch when I sign in to Windows", App.StartWithWindows, v => App.StartWithWindows = v));
+        var update = new Grid { Margin = new Thickness(2, 8, 2, 4) };
+        update.ColumnDefinitions.Add(new ColumnDefinition());
+        update.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        update.Children.Add(Ui.T("Version " + BuildInfo.Version + (Updater.IsDev ? " (dev build " + BuildInfo.Built + ")" : "") + ". Updates install by themselves.", 12.5, Ui.Sub));
+        var check = new Button { Content = "Check for update" };
+        check.Click += delegate { CheckForUpdate(true); };
+        Grid.SetColumn(check, 1);
+        update.Children.Add(check);
+        list.Children.Add(update);
+        var folder = new Button { Style = (Style)FindResource("Link"), Content = "Open the data folder (settings.json, state.json)", Margin = new Thickness(2, 6, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
+        folder.Click += delegate { Directory.CreateDirectory(App.Home); Process.Start(App.Home); };
+        list.Children.Add(folder);
+    }
+
+    UIElement Toggle(string label, bool value, Action<bool> set, bool enabled = true, int indent = 0)
+    {
+        var c = new CheckBox
+        {
+            Style = (Style)FindResource("Toggle"), IsChecked = value, IsEnabled = enabled, Margin = new Thickness(2 + indent * 16, 5, 2, 5),
+            Content = new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap, FontSize = 13, Foreground = indent > 0 ? Ui.Sub : Ui.Text }
+        };
+        c.Click += delegate { set(c.IsChecked == true); App.SaveSettings(settings); };
+        return c;
+    }
+
+    UIElement Minutes(string label, int value, Action<int> set)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(2, 5, 2, 5) };
+        row.Children.Add(Ui.T(label, 13, Ui.Text));
+        var box = new TextBox { Text = value.ToString(), Width = 52, Margin = new Thickness(10, 0, 8, 0), Padding = new Thickness(6, 3, 6, 3), TextAlignment = TextAlignment.Center };
+        box.LostFocus += delegate
+        {
+            int n;
+            if (!int.TryParse(box.Text, out n)) n = value;
+            n = Math.Min(1440, Math.Max(1, n));
+            box.Text = n.ToString();
+            set(n);
+            App.SaveSettings(settings);
+        };
+        box.KeyDown += (s, e) => { if (e.Key == Key.Enter) Keyboard.ClearFocus(); };
+        row.Children.Add(box);
+        row.Children.Add(Ui.T("minutes", 13, Ui.Sub));
+        return row;
+    }
+
+    UIElement WatchRow(Watch w)
+    {
+        Repo r = Repo.Parse(w.Url);
+        string note;
+        state.Notes.TryGetValue(w.Url, out note);
+        var card = new Border { CornerRadius = new CornerRadius(8), Background = Ui.Card, BorderBrush = Ui.Rule, BorderThickness = new Thickness(1), Padding = new Thickness(10, 8, 6, 8), Margin = new Thickness(0, 0, 0, 6) };
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var badge = Ui.Pill(r.Site, Ui.White, r.Kind == "github" ? Ui.Hex("#30363D") : r.Kind == "gitlab" ? Ui.Hex("#8C3A16") : Ui.Hex("#1D4F91"));
+        badge.Margin = new Thickness(0, 2, 10, 0);
+        badge.VerticalAlignment = VerticalAlignment.Top;
+        grid.Children.Add(badge);
+        var text = new StackPanel();
+        Grid.SetColumn(text, 1);
+        var name = Ui.T(r.Slug, 13, Ui.Text, true);
+        name.TextTrimming = TextTrimming.CharacterEllipsis;
+        name.ToolTip = r.Url;
+        text.Children.Add(name);
+        DateTime last = LastPoll(w);
+        string status = w.Mode == "claude" ? "Read by Claude every " + settings.ClaudeMinutes + " min while you use this PC" : "Read through the " + r.Site + " API";
+        if (last != DateTime.MinValue) status += " · checked " + Look.Age(DateTime.UtcNow - last) + " ago";
+        var line = Ui.T(note != null ? "⚠ " + note : status, 11.5, note != null ? Ui.Yellow : Ui.Sub);
+        line.TextWrapping = TextWrapping.Wrap;
+        line.Margin = new Thickness(0, 3, 0, 0);
+        text.Children.Add(line);
+        grid.Children.Add(text);
+        var access = new Button { Content = "Access…", Padding = new Thickness(10, 3, 10, 3), FontSize = 12, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(6, 0, 2, 0), ToolTip = "Token, CLI sign-in or Claude" };
+        access.Click += delegate { ShowAccess(w, note); };
+        Grid.SetColumn(access, 2);
+        grid.Children.Add(access);
+        var remove = IconButton("", "Stop watching", delegate
+        {
+            settings.Watches.Remove(w);
+            state.Open.RemoveAll(p => p.Watch == w.Url);
+            state.Closed.RemoveAll(p => p.Watch == w.Url);
+            state.LastPoll.Remove(w.Url);
+            state.Notes.Remove(w.Url);
+            state.NeedAccess.Remove(w.Url);
+            App.SaveSettings(settings);
+            App.SaveState(state);
+            Render();
+        });
+        remove.VerticalAlignment = VerticalAlignment.Top;
+        Grid.SetColumn(remove, 3);
+        grid.Children.Add(remove);
+        card.Child = grid;
+        return card;
+    }
+
+    // Returns why the address cannot be added, or null.
+    string AddWatch(string text)
+    {
+        Repo r;
+        try { r = Repo.Parse(text); }
+        catch (FormatException e) { return e.Message; }
+        if (settings.Watches.Any(w => w.Url == r.Url)) return "Already watched.";
+        var watch = new Watch { Url = r.Url };
+        settings.Watches.Add(watch);
+        App.SaveSettings(settings);
+        addBox.Text = "";
+        Render();
+        Poll(new List<Watch> { watch }, () => AskAccessIfNeeded(watch));
+        return null;
+    }
+
+    void AskAccessIfNeeded(Watch w)
+    {
+        string note;
+        if (settings.Watches.Contains(w) && state.NeedAccess.Contains(w.Url) && state.Notes.TryGetValue(w.Url, out note)) ShowAccess(w, note);
+    }
+
+    // How PR Watch can read w: sign in with the site's CLI (installed with winget if missing), a token, or Claude.
+    void ShowAccess(Watch w, string reason)
+    {
+        Repo r = Repo.Parse(w.Url);
+        Dialog dialog = null;
+        var content = new StackPanel();
+        content.Children.Add(Ui.Para(reason != null ? "PR Watch could not read it: " + reason + "." : "Now read " + (w.Mode == "claude" ? "by Claude." : "through the " + r.Site + " API."),
+            reason != null ? Ui.Yellow : Ui.Sub));
+        string cli = Auth.CliName(r);
+        if (cli != null)
+        {
+            content.Children.Add(Ui.Caption("SIGN IN WITH " + (r.Kind == "github" ? "GITHUB CLI" : "GITLAB CLI")));
+            bool installed = Cli.Find(cli) != null;
+            content.Children.Add(Ui.Para((installed ? "Opens a console window where " + cli + " signs you in to " + r.Host + "."
+                : cli + " is not installed: installs it with winget, then signs you in.") + " PR Watch then uses that sign-in.", Ui.Sub, 12.5));
+            var go = new Button { Content = installed ? "Sign in with " + cli : "Install " + cli + " and sign in", HorizontalAlignment = HorizontalAlignment.Left };
+            go.Click += async delegate
+            {
+                go.IsEnabled = false;
+                go.Content = "Waiting for the console window…";
+                await Task.Run(() => Cli.SignIn(r));
+                dialog.Choice = 10;
+                dialog.Close();
+            };
+            content.Children.Add(go);
+        }
+        content.Children.Add(Ui.Caption(cli != null ? "OR PASTE A TOKEN" : "PASTE A TOKEN"));
+        var how = Ui.Para(Auth.TokenNeeds(r) + " ", Ui.Sub, 12.5);
+        var link = new Hyperlink(new Run("Create one")) { Foreground = Ui.Blue };
+        link.Click += delegate { Process.Start(new ProcessStartInfo(Auth.TokenPage(r)) { UseShellExecute = true }); };
+        how.Inlines.Add(link);
+        content.Children.Add(how);
+        TextBox email = null;
+        if (r.Kind == "bitbucket")
+        {
+            HostAuth saved;
+            email = new TextBox { Margin = new Thickness(0, 0, 0, 6), Text = settings.Hosts.TryGetValue(r.Host, out saved) ? saved.Email ?? "" : "" };
+            content.Children.Add(Ui.T("Atlassian account email", 12, Ui.Sub));
+            content.Children.Add(email);
+            content.Children.Add(Ui.T("API token", 12, Ui.Sub));
+        }
+        var token = new PasswordBox();
+        content.Children.Add(token);
+        content.Children.Add(Ui.Caption("OR LET CLAUDE READ IT"));
+        content.Children.Add(Ui.Para("A hidden Claude Code reads it every " + settings.ClaudeMinutes + " minutes while you use this PC, through your MCP "
+            + "connectors, else gh or glab, else Claude in Chrome. It costs tokens; merging works the same way.", Ui.Sub, 12.5));
+        dialog = new Dialog(this, "Access to " + r.Slug, content, "Save token", "Use Claude", "Cancel");
+        Action enable = () => dialog.Buttons[0].IsEnabled = token.Password.Trim().Length > 0 && (email == null || email.Text.Trim().Length > 0);
+        token.PasswordChanged += delegate { enable(); };
+        if (email != null) email.TextChanged += delegate { enable(); };
+        enable();
+        dialog.ShowDialog();
+        if (dialog.Choice == 0) settings.Hosts[r.Host] = new HostAuth { Token = Auth.Protect(token.Password.Trim()), Email = email == null ? null : email.Text.Trim() };
+        if (dialog.Choice != 0 && dialog.Choice != 1 && dialog.Choice != 10) return;
+        w.Mode = dialog.Choice == 1 ? "claude" : "api";
+        App.SaveSettings(settings);
+        Render();
+        Poll(new List<Watch> { w }, () => AskAccessIfNeeded(w));
+    }
+}
+
+// "PRWatch.exe /demo <folder>": the panel with sample data, drawn offscreen to panel.png and settings.png (website, checks).
+static class Demo
+{
+    public static int Render(string folder)
+    {
+        new Application { Resources = Ui.Resources() }; // for the styles; never run
+        DateTime now = DateTime.UtcNow;
+        var s = new Settings { Height = 900 };
+        s.Watches.Add(new Watch { Url = "https://github.com/acme/web" });
+        s.Watches.Add(new Watch { Url = "https://gitlab.com/acme/platform/api" });
+        s.Watches.Add(new Watch { Url = "https://bitbucket.org/acme/engine", Mode = "claude" });
+        var st = new State();
+        foreach (Watch w in s.Watches) st.LastPoll[w.Url] = now.AddMinutes(-3);
+        Func<int, int, string, string, string, double, Pr> pr = (site, n, title, source, target, hours) =>
+        {
+            Pr p = Repo.Parse(s.Watches[site].Url).NewPr(n);
+            p.Title = title;
+            p.Url = p.Watch + "/pull/" + n;
+            p.Source = source;
+            p.Target = target;
+            p.Created = p.Updated = now.AddHours(-hours);
+            p.Me = "me";
+            p.Author = "me";
+            p.IsAuthor = true;
+            return p;
+        };
+        Pr a = pr(0, 482, "Cache shader variants per material", "feature/shader-cache", "main", 26.4);
+        a.Approved = a.Mergeable = true; a.Ci = "success"; a.HasReviewers = true;
+        Pr b = pr(1, 97, "Retry uploads when the storage times out", "fix/upload-retry", "develop", 5.2);
+        b.Approved = true; b.Ci = "pending"; b.Unresolved = 1; b.HasReviewers = true;
+        Pr c = pr(2, 1204, "Rework the settings dialog layout", "feature/settings-ui", "develop", 2.6);
+        c.HasReviewers = true;
+        Pr d = pr(0, 479, "Bump FFmpeg to 7.1", "chore/ffmpeg-7.1", "main", 50.3);
+        d.ChangesRequested = true; d.Unresolved = 3; d.HasReviewers = true;
+        Pr e = pr(2, 1198, "Stream decoder: drop late frames", "fix/late-frames", "develop", 0.8);
+        Pr f = pr(1, 95, "Fix a crash when a device is unplugged", "fix/unplug-crash", "develop", 30.1);
+        f.MyApproved = true; f.Unresolved = 2;
+        Pr g = pr(0, 485, "Docs: describe the release flow", "docs/release-flow", "main", 1.5);
+        Pr h = pr(2, 1201, "Spike: GPU timeline capture", "spike/gpu-timeline", "develop", 28.2);
+        h.Draft = true;
+        foreach (Pr p in new[] { e, f }) { p.IsAuthor = false; p.IsReviewer = p.HasReviewers = true; p.Author = "dana"; }
+        foreach (Pr p in new[] { g, h }) { p.IsAuthor = false; p.Author = "sam"; }
+        Pr i = pr(1, 93, "Pin the CI image to Ubuntu 24.04", "ci/ubuntu-24", "develop", 20);
+        i.State = "merged"; i.ClosedAt = now.AddHours(-2);
+        Pr j = pr(0, 470, "Experiment: async asset loader", "exp/async-loader", "main", 90);
+        j.State = "declined"; j.ClosedAt = now.AddHours(-5);
+        st.Open.AddRange(new[] { a, b, c, d, e, f, g, h });
+        st.Closed.AddRange(new[] { i, j });
+        Directory.CreateDirectory(folder);
+        var main = new MainWindow(true, s, st);
+        Save(main, Path.Combine(folder, "panel.png"));
+        main.ShowSettingsPage(true);
+        Save(main, Path.Combine(folder, "settings.png"));
+        return 0;
+    }
+
+    static void Save(Window w, string file)
+    {
+        var root = (FrameworkElement)w.Content;
+        var size = new Size(w.Width, w.Height);
+        root.Measure(size);
+        root.Arrange(new Rect(size));
+        root.UpdateLayout();
+        var bitmap = new RenderTargetBitmap((int)(size.Width * 2), (int)(size.Height * 2), 192, 192, PixelFormats.Pbgra32);
+        bitmap.Render(root);
+        var png = new PngBitmapEncoder();
+        png.Frames.Add(BitmapFrame.Create(bitmap));
+        using (FileStream out_ = File.Create(file)) png.Save(out_);
+    }
+}

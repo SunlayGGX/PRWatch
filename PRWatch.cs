@@ -1,0 +1,1312 @@
+// PR Watch: a tray app that watches the pull requests (merge requests) of GitHub, GitLab and Bitbucket Cloud repositories.
+// It sorts the ones you wrote, the ones you review and the ones nobody reviews yet, shows their state, and pops up when one
+// needs you. This file holds everything but the windows (Ui.cs). Built by build.ps1 with the C# 5 compiler that ships with
+// Windows (.NET Framework 4.x): no string interpolation, no ?. operator.
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Automation;
+using Microsoft.Win32;
+
+class Ev { public string Who, Name, Kind; public DateTime At; } // Kind: comment, approve or changes (requested)
+
+class Pr
+{
+    public string Key, Watch, Kind, Repo, Url, Title, Source, Target, Author, AuthorName, Me, MergeMethod;
+    public string State = "open", Ci = "none"; // State: open, merged, declined. Ci (latest commit): success, pending, failed, none
+    public int Number, Unresolved;
+    public DateTime Created, Updated, ClosedAt;
+    public bool Draft, SameRepo = true, IsAuthor, IsReviewer, HasReviewers, Approved, ChangesRequested, MyApproved, MyChanges, Conflicts, Mergeable;
+    public List<Ev> Events = new List<Ev>();
+    public DateTime NotifiedAt, SeenEventAt, StaleFor; // notification markers, kept across polls and restarts
+    public int UnassignedLevel;
+
+    // author, assigned (you review it), unassigned (no reviewer yet), or null: someone else reviews it, not shown
+    public string Group() { return IsAuthor ? "author" : IsReviewer ? "assigned" : HasReviewers ? null : "unassigned"; }
+    public string Ref() { return (Kind == "gitlab" ? "!" : "#") + Number.ToString(CultureInfo.InvariantCulture); }
+
+    // Who is who, once the author, the reviewers and the signed-in account are known.
+    public void Place(string me, IEnumerable<string> reviewers)
+    {
+        Me = me;
+        var set = new HashSet<string>(reviewers.Where(r => !string.IsNullOrEmpty(r) && r != Author));
+        IsAuthor = me != null && Author == me;
+        IsReviewer = me != null && set.Contains(me);
+        HasReviewers = set.Count > 0;
+    }
+}
+
+class Watch { public string Url, Mode = "api"; } // Mode: api (direct API calls), claude (a hidden Claude Code reads it)
+class HostAuth { public string Token, Email; } // Token is encrypted for this Windows user (DPAPI); Email: Bitbucket API tokens
+
+class Settings
+{
+    public List<Watch> Watches = new List<Watch>();
+    public Dictionary<string, HostAuth> Hosts = new Dictionary<string, HostAuth>();
+    public bool Polling = true, Popups = true, NotifyStale = true, NotifyReviews = true, NotifyReplies = true, NotifyUnassigned = true;
+    public int ApiMinutes = 15, ClaudeMinutes = 30;
+    public bool Placed;
+    public double Left, Top, Width = 480, Height = 700;
+    public List<string> Collapsed = new List<string>();
+}
+
+// Everything needed to pick up where PR Watch stopped: rewritten after every poll and every minute.
+class State
+{
+    public List<Pr> Open = new List<Pr>(), Closed = new List<Pr>();
+    public Dictionary<string, DateTime> LastPoll = new Dictionary<string, DateTime>(); // per watched URL: last attempt
+    public Dictionary<string, string> Notes = new Dictionary<string, string>(); // per watched URL: why the last poll failed
+    public List<string> NeedAccess = new List<string>(); // watched URLs whose last poll failed for lack of access
+    public DateTime LastUpdateCheck;
+}
+
+static class App
+{
+    public static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PRWatch");
+    static readonly string SettingsPath = Path.Combine(Home, "settings.json"), StatePath = Path.Combine(Home, "state.json");
+    public static readonly string Exe = Assembly.GetEntryAssembly() == null ? "" : Assembly.GetEntryAssembly().Location;
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run"; // also written by Setup.cs
+    static Mutex single;
+
+    public static Settings LoadSettings() { return Load<Settings>(SettingsPath); }
+    public static State LoadState() { return Load<State>(StatePath); }
+    public static void SaveSettings(Settings s) { Write(SettingsPath, J.Write(s)); }
+    public static void SaveState(State s) { Write(StatePath, J.Write(s)); }
+
+    static T Load<T>(string path) where T : class, new()
+    {
+        try { if (File.Exists(path)) return J.Parse<T>(File.ReadAllText(path, Encoding.UTF8)) ?? new T(); }
+        catch (Exception)
+        {
+            try { File.Copy(path, path + ".bad", true); } // unreadable: kept aside for a look, PR Watch starts fresh
+            catch (Exception) { }
+        }
+        return new T();
+    }
+
+    // Written aside then swapped in, so a crash mid-write never leaves half a file.
+    static void Write(string path, string text)
+    {
+        Directory.CreateDirectory(Home);
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, text, new UTF8Encoding(false));
+        try
+        {
+            if (File.Exists(path)) File.Replace(tmp, path, null);
+            else File.Move(tmp, path);
+        }
+        catch (IOException) // the file is briefly held by another program (antivirus...)
+        {
+            File.Copy(tmp, path, true);
+            File.Delete(tmp);
+        }
+    }
+
+    public static bool StartWithWindows
+    {
+        get { using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKey)) return key != null && key.GetValue("PRWatch") != null; }
+        set
+        {
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunKey))
+                if (value) key.SetValue("PRWatch", "\"" + Exe + "\" /tray");
+                else key.DeleteValue("PRWatch", false);
+        }
+    }
+
+    // One PR Watch per Windows session. A restart after an update waits for the old copy to let go.
+    public static bool TakeSingle(bool wait)
+    {
+        single = new Mutex(false, @"Local\PRWatch");
+        try { return single.WaitOne(wait ? 20000 : 0); }
+        catch (AbandonedMutexException) { return true; } // the last copy crashed
+    }
+
+    public static void ReleaseSingle()
+    {
+        try { single.ReleaseMutex(); }
+        catch (Exception) { }
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct LastInput { public uint Size, Time; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput info);
+
+    // Time since the last key press or mouse move.
+    public static TimeSpan Idle()
+    {
+        var info = new LastInput { Size = 8 };
+        if (!GetLastInputInfo(ref info)) return TimeSpan.Zero;
+        return TimeSpan.FromMilliseconds(unchecked((uint)Environment.TickCount - info.Time));
+    }
+}
+
+// JSON through the serializer built into .NET Framework: objects come back as dictionaries, arrays as object[].
+static class J
+{
+    static readonly JavaScriptSerializer serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue, RecursionLimit = 256 };
+
+    public static object Parse(string json) { return serializer.DeserializeObject(json); }
+    public static T Parse<T>(string json) { return serializer.Deserialize<T>(json); }
+    public static string Write(object o) { return serializer.Serialize(o); }
+
+    public static object At(object o, string path)
+    {
+        foreach (string part in path.Split('.'))
+        {
+            var d = o as IDictionary<string, object>;
+            if (d == null || !d.TryGetValue(part, out o)) return null;
+        }
+        return o;
+    }
+
+    public static string S(object o, string path)
+    {
+        object v = At(o, path);
+        return v == null ? null : v as string ?? Convert.ToString(v, CultureInfo.InvariantCulture);
+    }
+
+    public static bool B(object o, string path) { return At(o, path) as bool? == true; }
+
+    public static int I(object o, string path)
+    {
+        object v = At(o, path);
+        return v is int ? (int)v : v is long ? (int)(long)v : v is decimal ? (int)(decimal)v : 0;
+    }
+
+    public static IEnumerable<object> L(object o, string path) { return ((path == null ? o : At(o, path)) as object[]) ?? new object[0]; }
+
+    public static DateTime T(object o, string path) { return Time(S(o, path)); }
+
+    public static DateTime Time(string s)
+    {
+        DateTime t;
+        return s != null && DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out t)
+            ? t : DateTime.MinValue;
+    }
+}
+
+class ApiException : Exception
+{
+    public readonly int Status; // 0: no answer (offline...)
+    public ApiException(int status, string message) : base(message) { Status = status; }
+    // Refused or invisible: a missing, wrong or too weak token. 404 too, since sites answer that for private repositories.
+    public bool NeedsAccess { get { return Status == 401 || Status == 403 || Status == 404; } }
+}
+
+class Api
+{
+    readonly string authorization;
+    public Api(string authorization) { this.authorization = authorization; }
+
+    public object Get(string url) { string ignored; return Send("GET", url, null, out ignored); }
+    public object Send(string method, string url, object body) { string ignored; return Send(method, url, body, out ignored); }
+
+    public object Send(string method, string url, object body, out string location)
+    {
+        ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12; // .NET Framework may default to TLS 1.0
+        for (int hop = 0; ; hop++)
+        {
+            var request = (HttpWebRequest)WebRequest.Create(url);
+            request.Method = method;
+            request.UserAgent = "PRWatch"; // GitHub refuses requests without one
+            request.Accept = "application/json";
+            request.Timeout = request.ReadWriteTimeout = 30000;
+            request.AllowAutoRedirect = false; // followed below: .NET drops the Authorization header on redirects
+            if (authorization != null) request.Headers[HttpRequestHeader.Authorization] = authorization;
+            if (body != null)
+            {
+                byte[] data = Encoding.UTF8.GetBytes(J.Write(body));
+                request.ContentType = "application/json";
+                using (Stream s = request.GetRequestStream()) s.Write(data, 0, data.Length);
+            }
+            else if (method != "GET") request.ContentLength = 0;
+            try
+            {
+                using (var response = (HttpWebResponse)request.GetResponse())
+                {
+                    int code = (int)response.StatusCode;
+                    location = response.Headers["Location"];
+                    if (code >= 300 && code < 400 && location != null && method == "GET" && hop < 5)
+                    {
+                        url = new Uri(new Uri(url), location).ToString();
+                        continue;
+                    }
+                    string text = Read(response);
+                    return text.Trim().Length == 0 ? null : J.Parse(text);
+                }
+            }
+            catch (WebException e)
+            {
+                var response = e.Response as HttpWebResponse;
+                if (response == null) throw new ApiException(0, e.Message);
+                using (response)
+                {
+                    int code = (int)response.StatusCode;
+                    throw new ApiException(code, Reason(Read(response)) ?? code + " " + response.StatusDescription);
+                }
+            }
+        }
+    }
+
+    static string Read(WebResponse response)
+    {
+        using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8)) return reader.ReadToEnd();
+    }
+
+    // The reason a site gives for a refusal: Bitbucket error.message, GitHub and GitLab message (GitLab: sometimes an object).
+    static string Reason(string text)
+    {
+        try
+        {
+            object o = J.Parse(text);
+            object m = J.At(o, "error.message") ?? J.At(o, "message") ?? J.At(o, "error");
+            return m == null ? null : m as string ?? J.Write(m);
+        }
+        catch (Exception) { return null; } // not JSON: an HTML error page
+    }
+}
+
+// A watched repository and its site's API. Identity strings: GitHub login, GitLab username, Bitbucket account uuid.
+abstract class Repo
+{
+    public string Url, Host, Slug, Kind; // Url: the repository page. Slug: owner/repo (GitLab: group/subgroup/project)
+    public Api Api; // set before use, with the account's token
+
+    public string Name { get { return Slug.Substring(Slug.LastIndexOf('/') + 1); } }
+    public string Site { get { return Kind == "github" ? "GitHub" : Kind == "gitlab" ? "GitLab" : "Bitbucket"; } }
+
+    public abstract string Me();
+    public abstract List<Pr> Open(string me);
+    public abstract string StateOf(int number); // open, merged or declined
+    // Merges, points PRs based on its branch at its target, deletes its branch. Returns what failed after the merge, or null.
+    public abstract string Merge(Pr p, List<Pr> dependents);
+
+    public static Repo Parse(string text)
+    {
+        Uri u;
+        if (!Uri.TryCreate((text ?? "").Trim(), UriKind.Absolute, out u) || (u.Scheme != "https" && u.Scheme != "http"))
+            throw new FormatException("Paste the repository's web address, such as https://github.com/owner/repo.");
+        string host = u.Host.ToLowerInvariant(), path = Uri.UnescapeDataString(u.AbsolutePath).Trim('/');
+        int cut = path.IndexOf("/-/", StringComparison.Ordinal); // a GitLab page inside the project
+        if (cut >= 0) path = path.Substring(0, cut);
+        if (path.EndsWith(".git", StringComparison.OrdinalIgnoreCase)) path = path.Substring(0, path.Length - 4);
+        if (host.StartsWith("www.")) host = host.Substring(4);
+        string[] parts = path.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+        Repo r;
+        if (host == "bitbucket.org") r = new BitbucketRepo();
+        else if (host.Contains("github")) r = new GitHubRepo();
+        else r = new GitLabRepo(); // gitlab.com or a GitLab of its own; shortcut: Bitbucket Server is not handled, Claude can read it
+        if (r.Kind != "gitlab") parts = parts.Take(2).ToArray(); // the rest is a page of the repository
+        if (parts.Length < 2) throw new FormatException("This address has no owner/repository part.");
+        r.Host = host;
+        r.Slug = string.Join("/", parts);
+        r.Url = "https://" + host + "/" + r.Slug;
+        return r;
+    }
+
+    public Pr NewPr(int number)
+    {
+        return new Pr { Watch = Url, Kind = Kind, Repo = Name, Number = number, Key = Url + "#" + number.ToString(CultureInfo.InvariantCulture) };
+    }
+
+    protected static Ev Event(string who, string name, string kind, DateTime at) { return new Ev { Who = who, Name = name ?? who, Kind = kind, At = at }; }
+
+    // Branch in a URL path, its slashes kept.
+    protected static string BranchPath(string branch) { return Uri.EscapeDataString(branch).Replace("%2F", "/"); }
+
+    // Runs one after-merge step; its failure is reported, the next steps still run.
+    protected static void Step(List<string> problems, string what, Action action, params int[] fine)
+    {
+        try { action(); }
+        catch (ApiException e) { if (!fine.Contains(e.Status)) problems.Add(what + ": " + e.Message); }
+    }
+
+    protected static string Problems(List<string> problems) { return problems.Count == 0 ? null : "Merged, but could not " + string.Join("; ", problems); }
+
+    protected static string Ci(bool any, bool failed, bool pending) { return !any ? "none" : failed ? "failed" : pending ? "pending" : "success"; }
+}
+
+class GitHubRepo : Repo
+{
+    public GitHubRepo() { Kind = "github"; }
+    string Rest { get { return Host == "github.com" ? "https://api.github.com" : "https://" + Host + "/api/v3"; } }
+    string Graph { get { return Host == "github.com" ? "https://api.github.com/graphql" : "https://" + Host + "/api/graphql"; } }
+
+    // Resolved review threads only exist in GraphQL, which also gets everything in one call.
+    const string PrQuery = @"query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
+  viewerDefaultMergeMethod
+  pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes {
+    number title url isDraft createdAt updatedAt headRefName baseRefName isCrossRepository mergeable reviewDecision
+    author { login }
+    assignees(first: 10) { nodes { login } }
+    reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } }
+    latestOpinionatedReviews(first: 20) { nodes { author { login } state } }
+    reviews(last: 30) { nodes { author { login } state submittedAt } }
+    comments(last: 30) { nodes { author { login } createdAt } }
+    reviewThreads(first: 50) { nodes { isResolved comments(first: 20) { nodes { author { login } createdAt } } } }
+    commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+  } } } }";
+
+    object Query(string query)
+    {
+        string owner = Slug.Split('/')[0];
+        object o = Api.Send("POST", Graph, new Dictionary<string, object> {
+            { "query", query }, { "variables", new Dictionary<string, object> { { "owner", owner }, { "name", Name } } } });
+        object error = J.L(o, "errors").FirstOrDefault();
+        if (error != null) throw new ApiException(J.S(error, "type") == "NOT_FOUND" ? 404 : 400, J.S(error, "message"));
+        return J.At(o, "data");
+    }
+
+    public override string Me() { return J.S(Query("query { viewer { login } }"), "viewer.login"); }
+
+    public override List<Pr> Open(string me)
+    {
+        object repo = J.At(Query(PrQuery), "repository");
+        string method = J.S(repo, "viewerDefaultMergeMethod");
+        return J.L(repo, "pullRequests.nodes").Select(n => Read(n, me, method)).ToList(); // shortcut: 50 most recently updated only
+    }
+
+    public Pr Read(object n, string me, string method)
+    {
+        Pr p = NewPr(J.I(n, "number"));
+        p.Title = J.S(n, "title");
+        p.Url = J.S(n, "url");
+        p.Draft = J.B(n, "isDraft");
+        p.Created = J.T(n, "createdAt");
+        p.Updated = J.T(n, "updatedAt");
+        p.Source = J.S(n, "headRefName");
+        p.Target = J.S(n, "baseRefName");
+        p.SameRepo = !J.B(n, "isCrossRepository");
+        p.Author = p.AuthorName = J.S(n, "author.login");
+        p.MergeMethod = method;
+        var reviewers = new List<string>();
+        reviewers.AddRange(J.L(n, "assignees.nodes").Select(a => J.S(a, "login")));
+        reviewers.AddRange(J.L(n, "reviewRequests.nodes").Select(r => J.S(r, "requestedReviewer.login")));
+        foreach (object r in J.L(n, "reviews.nodes"))
+        {
+            string who = J.S(r, "author.login"), state = J.S(r, "state");
+            reviewers.Add(who);
+            string kind = state == "APPROVED" ? "approve" : state == "CHANGES_REQUESTED" ? "changes" : state == "COMMENTED" ? "comment" : null;
+            if (kind != null) p.Events.Add(Event(who, null, kind, J.T(r, "submittedAt")));
+        }
+        foreach (object c in J.L(n, "comments.nodes")) p.Events.Add(Event(J.S(c, "author.login"), null, "comment", J.T(c, "createdAt")));
+        foreach (object t in J.L(n, "reviewThreads.nodes"))
+        {
+            if (!J.B(t, "isResolved")) p.Unresolved++;
+            foreach (object c in J.L(t, "comments.nodes")) p.Events.Add(Event(J.S(c, "author.login"), null, "comment", J.T(c, "createdAt")));
+        }
+        bool approved = false, changes = false;
+        foreach (object r in J.L(n, "latestOpinionatedReviews.nodes"))
+        {
+            string who = J.S(r, "author.login"), state = J.S(r, "state");
+            reviewers.Add(who);
+            if (state == "APPROVED") { approved = true; p.MyApproved |= who == me; }
+            if (state == "CHANGES_REQUESTED") { changes = true; p.MyChanges |= who == me; }
+        }
+        string decision = J.S(n, "reviewDecision"); // null when the repository requires no review
+        p.ChangesRequested = decision == "CHANGES_REQUESTED" || (decision == null && changes);
+        p.Approved = decision == "APPROVED" || (decision == null && approved && !changes);
+        string rollup = J.S(J.L(n, "commits.nodes").FirstOrDefault(), "commit.statusCheckRollup.state");
+        p.Ci = rollup == null ? "none" : rollup == "SUCCESS" ? "success" : rollup == "PENDING" || rollup == "EXPECTED" ? "pending" : "failed";
+        string mergeable = J.S(n, "mergeable"); // UNKNOWN while GitHub computes it
+        p.Conflicts = mergeable == "CONFLICTING";
+        p.Mergeable = mergeable == "MERGEABLE" && (p.Ci == "success" || p.Ci == "none") && !p.Draft;
+        p.Place(me, reviewers);
+        return p;
+    }
+
+    public override string StateOf(int number)
+    {
+        string state = J.S(Query("query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { pullRequest(number: "
+            + number.ToString(CultureInfo.InvariantCulture) + ") { state } } }"), "repository.pullRequest.state");
+        return state == "MERGED" ? "merged" : state == "CLOSED" ? "declined" : "open";
+    }
+
+    public override string Merge(Pr p, List<Pr> dependents)
+    {
+        string repo = Rest + "/repos/" + Slug;
+        Api.Send("PUT", repo + "/pulls/" + p.Number + "/merge", new Dictionary<string, object> { { "merge_method", (p.MergeMethod ?? "MERGE").ToLowerInvariant() } });
+        var problems = new List<string>();
+        foreach (Pr d in dependents)
+            Step(problems, "retarget " + d.Ref(), () => Api.Send("PATCH", repo + "/pulls/" + d.Number, new Dictionary<string, object> { { "base", p.Target } }));
+        if (p.SameRepo) // 422: already deleted (the repository deletes merged branches)
+            Step(problems, "delete " + p.Source, () => Api.Send("DELETE", repo + "/git/refs/heads/" + BranchPath(p.Source), null), 404, 422);
+        return Problems(problems);
+    }
+}
+
+class GitLabRepo : Repo
+{
+    public GitLabRepo() { Kind = "gitlab"; }
+    string Base { get { return "https://" + Host + "/api/v4/projects/" + Uri.EscapeDataString(Slug); } }
+
+    public override string Me() { return J.S(Api.Get("https://" + Host + "/api/v4/user"), "username"); }
+
+    public override List<Pr> Open(string me)
+    {
+        return J.L(Api.Get(Base + "/merge_requests?state=opened&per_page=100"), null).Select(m => Read(m, me)).ToList(); // shortcut: first 100 only
+    }
+
+    Pr Read(object m, string me)
+    {
+        Pr p = NewPr(J.I(m, "iid"));
+        string mr = Base + "/merge_requests/" + p.Number;
+        p.Title = J.S(m, "title");
+        p.Url = J.S(m, "web_url");
+        p.Draft = J.B(m, "draft");
+        p.Created = J.T(m, "created_at");
+        p.Updated = J.T(m, "updated_at");
+        p.Source = J.S(m, "source_branch");
+        p.Target = J.S(m, "target_branch");
+        p.SameRepo = J.I(m, "source_project_id") == J.I(m, "target_project_id");
+        p.Author = J.S(m, "author.username");
+        p.AuthorName = J.S(m, "author.name");
+        p.Conflicts = J.B(m, "has_conflicts");
+        var reviewers = J.L(m, "reviewers").Concat(J.L(m, "assignees")).Select(u => J.S(u, "username")).ToList();
+
+        object approvals = Api.Get(mr + "/approvals"); // "approved" is also true with no approval when none is required
+        var approvers = J.L(approvals, "approved_by").Select(a => J.S(a, "user.username")).ToList();
+        p.Approved = approvers.Count > 0 && J.I(approvals, "approvals_left") == 0;
+        p.MyApproved = approvers.Contains(me);
+        try
+        {
+            foreach (object r in J.L(Api.Get(mr + "/reviewers"), null))
+                if (J.S(r, "state") == "requested_changes")
+                {
+                    p.ChangesRequested = true;
+                    p.MyChanges |= J.S(r, "user.username") == me;
+                }
+        }
+        catch (ApiException e) { if (e.Status != 404) throw; } // older GitLab: no review states
+        foreach (object d in J.L(Api.Get(mr + "/discussions?per_page=100"), null))
+        {
+            object[] notes = J.L(d, "notes").ToArray();
+            if (notes.Any(n => J.B(n, "resolvable") && !J.B(n, "resolved"))) p.Unresolved++;
+            foreach (object n in notes)
+            {
+                string body = J.S(n, "body") ?? "";
+                string kind = !J.B(n, "system") ? "comment" : body.StartsWith("approved") ? "approve" : body.StartsWith("requested changes") ? "changes" : null;
+                if (kind != null) p.Events.Add(Event(J.S(n, "author.username"), J.S(n, "author.name"), kind, J.T(n, "created_at")));
+            }
+        }
+        p.Place(me, reviewers);
+        if (p.IsAuthor && p.Approved && !p.ChangesRequested) // CI and mergeability only matter for the author's approved MRs
+        {
+            object one = Api.Get(mr);
+            string status = J.S(one, "head_pipeline.status");
+            p.Ci = Ci(status != null, status == "failed" || status == "canceled", status != "success" && status != "skipped" && status != "manual");
+            p.Conflicts = J.B(one, "has_conflicts");
+            p.Mergeable = J.S(one, "detailed_merge_status") == "mergeable"; // covers CI, conflicts, threads and draft
+        }
+        return p;
+    }
+
+    public override string StateOf(int number)
+    {
+        string state = J.S(Api.Get(Base + "/merge_requests/" + number), "state");
+        return state == "merged" ? "merged" : state == "closed" ? "declined" : "open";
+    }
+
+    public override string Merge(Pr p, List<Pr> dependents)
+    {
+        // The branch goes last, ourselves: GitLab retargets MRs only when it deletes the branch, and not in every version.
+        Api.Send("PUT", Base + "/merge_requests/" + p.Number + "/merge", new Dictionary<string, object> { { "should_remove_source_branch", false } });
+        var problems = new List<string>();
+        foreach (Pr d in dependents)
+            Step(problems, "retarget " + d.Ref(), () => Api.Send("PUT", Base + "/merge_requests/" + d.Number, new Dictionary<string, object> { { "target_branch", p.Target } }));
+        if (p.SameRepo) // 404: the project deletes merged branches itself
+            Step(problems, "delete " + p.Source, () => Api.Send("DELETE", Base + "/repository/branches/" + Uri.EscapeDataString(p.Source), null), 404);
+        return Problems(problems);
+    }
+}
+
+class BitbucketRepo : Repo
+{
+    public BitbucketRepo() { Kind = "bitbucket"; }
+    string Base { get { return "https://api.bitbucket.org/2.0/repositories/" + Slug; } }
+
+    public override string Me() { return J.S(Api.Get("https://api.bitbucket.org/2.0/user"), "uuid"); }
+
+    IEnumerable<object> Pages(string url)
+    {
+        while (url != null)
+        {
+            object page = Api.Get(url);
+            foreach (object v in J.L(page, "values")) yield return v;
+            url = J.S(page, "next");
+        }
+    }
+
+    public override List<Pr> Open(string me)
+    {
+        return Pages(Base + "/pullrequests?state=OPEN&pagelen=50&fields=%2Bvalues.participants,%2Bvalues.reviewers").Select(b => Read(b, me)).ToList();
+    }
+
+    Pr Read(object b, string me)
+    {
+        Pr p = NewPr(J.I(b, "id"));
+        string pr = Base + "/pullrequests/" + p.Number;
+        p.Title = J.S(b, "title");
+        p.Url = J.S(b, "links.html.href");
+        p.Draft = J.B(b, "draft");
+        p.Created = J.T(b, "created_on");
+        p.Updated = J.T(b, "updated_on");
+        p.Source = J.S(b, "source.branch.name");
+        p.Target = J.S(b, "destination.branch.name");
+        p.SameRepo = J.S(b, "source.repository.full_name") == J.S(b, "destination.repository.full_name");
+        p.Author = J.S(b, "author.uuid");
+        p.AuthorName = J.S(b, "author.display_name");
+        var reviewers = J.L(b, "reviewers").Select(r => J.S(r, "uuid")).ToList();
+        foreach (object x in J.L(b, "participants"))
+        {
+            string who = J.S(x, "user.uuid"), name = J.S(x, "user.display_name"), state = J.S(x, "state");
+            if (J.S(x, "role") == "REVIEWER") reviewers.Add(who);
+            DateTime at = J.T(x, "participated_on");
+            if (J.B(x, "approved"))
+            {
+                p.Approved = true;
+                p.MyApproved |= who == me;
+                p.Events.Add(Event(who, name, "approve", at));
+            }
+            if (state == "changes_requested")
+            {
+                p.ChangesRequested = true;
+                p.MyChanges |= who == me;
+                p.Events.Add(Event(who, name, "changes", at));
+            }
+        }
+        if (p.ChangesRequested) p.Approved = false;
+        foreach (object c in Pages(pr + "/comments?pagelen=100"))
+        {
+            if (J.B(c, "deleted") || J.B(c, "pending")) continue; // pending: a draft comment not posted yet
+            if (J.At(c, "inline") != null && J.At(c, "parent") == null && J.At(c, "resolution") == null) p.Unresolved++;
+            p.Events.Add(Event(J.S(c, "user.uuid"), J.S(c, "user.display_name"), "comment", J.T(c, "created_on")));
+        }
+        p.Place(me, reviewers);
+        if (p.IsAuthor && p.Approved) // CI and conflicts only matter for the author's approved PRs
+        {
+            var states = Pages(Base + "/commit/" + J.S(b, "source.commit.hash") + "/statuses?pagelen=100").Select(s => J.S(s, "state")).ToList();
+            p.Ci = Ci(states.Count > 0, states.Any(s => s == "FAILED" || s == "STOPPED"), states.Any(s => s == "INPROGRESS"));
+            p.Conflicts = Pages(pr + "/diffstat?pagelen=500").Any(d => J.S(d, "status") == "merge conflict");
+            p.Mergeable = !p.Conflicts && (p.Ci == "success" || p.Ci == "none") && !p.Draft;
+        }
+        return p;
+    }
+
+    public override string StateOf(int number)
+    {
+        string state = J.S(Api.Get(Base + "/pullrequests/" + number), "state");
+        return state == "MERGED" ? "merged" : state == "DECLINED" || state == "SUPERSEDED" ? "declined" : "open";
+    }
+
+    public override string Merge(Pr p, List<Pr> dependents)
+    {
+        // Bitbucket declines PRs whose target branch is deleted: retarget them before the branch goes.
+        string location;
+        object result = Api.Send("POST", Base + "/pullrequests/" + p.Number + "/merge",
+            new Dictionary<string, object> { { "type", "pullrequest" }, { "close_source_branch", false } }, out location);
+        string task = J.S(result, "task_status") == null ? null : location ?? J.S(result, "links.self.href"); // a long merge runs as a task
+        for (int i = 0; task != null && i < 60; i++)
+        {
+            Thread.Sleep(2000);
+            object status = Api.Get(task);
+            string s = J.S(status, "task_status");
+            if (s == "SUCCESS") break;
+            if (s != "PENDING") throw new ApiException(409, J.S(status, "merge_result.error.message") ?? "Bitbucket could not merge it (" + s + ").");
+        }
+        var problems = new List<string>();
+        foreach (Pr d in dependents)
+            Step(problems, "retarget " + d.Ref(), () => Api.Send("PUT", Base + "/pullrequests/" + d.Number, new Dictionary<string, object> {
+                { "title", d.Title }, { "destination", new Dictionary<string, object> { { "branch", new Dictionary<string, object> { { "name", p.Target } } } } } }));
+        if (p.SameRepo) Step(problems, "delete " + p.Source, () => Api.Send("DELETE", Base + "/refs/branches/" + BranchPath(p.Source), null), 404);
+        return Problems(problems);
+    }
+}
+
+// Tokens: the one saved in settings for the host, else the sign-in of GitHub CLI (gh) or GitLab CLI (glab).
+static class Auth
+{
+    public static string Protect(string token)
+    {
+        return Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(token), null, DataProtectionScope.CurrentUser));
+    }
+
+    static string Unprotect(string token)
+    {
+        try { return Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(token), null, DataProtectionScope.CurrentUser)); }
+        catch (Exception) { return null; } // saved by another Windows user or corrupted
+    }
+
+    // The Authorization header for r, or null. source says where its token came from.
+    public static string Header(Dictionary<string, HostAuth> hosts, Repo r, out string source)
+    {
+        HostAuth a;
+        string token = null, email = null;
+        source = "saved token";
+        if (hosts.TryGetValue(r.Host, out a) && a.Token != null)
+        {
+            token = Unprotect(a.Token);
+            email = a.Email;
+        }
+        if (string.IsNullOrEmpty(token))
+        {
+            string cli = CliName(r);
+            source = cli + " sign-in";
+            token = cli == null ? null : CliToken(r);
+        }
+        if (string.IsNullOrEmpty(token)) return null;
+        if (r.Kind == "bitbucket" && !string.IsNullOrEmpty(email)) // Atlassian API token: basic auth with the account email
+            return "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(email + ":" + token));
+        return "Bearer " + token;
+    }
+
+    public static string CliName(Repo r) { return r.Kind == "github" ? "gh" : r.Kind == "gitlab" ? "glab" : null; }
+
+    static string CliToken(Repo r)
+    {
+        string exe = Cli.Find(CliName(r));
+        if (exe == null) return null;
+        string token = Cli.Run(exe, (r.Kind == "github" ? "auth token -h " : "config get token -h ") + r.Host, 15);
+        return token.Length > 0 && !token.Contains(" ") && !token.Contains("\n") ? token : null;
+    }
+
+    // Where to make a token for r, and what it needs.
+    public static string TokenPage(Repo r)
+    {
+        if (r.Kind == "github") return "https://" + r.Host + "/settings/tokens/new?scopes=repo&description=PR%20Watch";
+        if (r.Kind == "gitlab") return "https://" + r.Host + "/-/user_settings/personal_access_tokens?name=PR%20Watch&scopes=api";
+        return "https://id.atlassian.com/manage-profile/security/api-tokens";
+    }
+
+    public static string TokenNeeds(Repo r)
+    {
+        if (r.Kind == "github") return "A classic token with the repo scope.";
+        if (r.Kind == "gitlab") return "A personal access token with the api scope.";
+        return "An Atlassian API token with scopes for Bitbucket: read:user, read:repository, write:repository, read:pullrequest, write:pullrequest. Bitbucket needs your Atlassian account email with it.";
+    }
+}
+
+static class Cli
+{
+    // name.exe on the PATH as the registry has it now, so a tool installed after PR Watch started is found too.
+    public static string Find(string name)
+    {
+        string path = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Machine) + ";"
+            + Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User) + ";" + Environment.GetEnvironmentVariable("PATH");
+        foreach (string dir in path.Split(';'))
+        {
+            if (dir.Trim().Length == 0) continue;
+            try
+            {
+                string file = Path.Combine(Environment.ExpandEnvironmentVariables(dir.Trim().Trim('"')), name + ".exe");
+                if (File.Exists(file)) return file;
+            }
+            catch (ArgumentException) { } // a malformed PATH entry
+        }
+        return null;
+    }
+
+    // Hidden run; its output, or "" when it fails or hangs.
+    public static string Run(string exe, string args, int seconds)
+    {
+        var psi = new ProcessStartInfo(exe, args)
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8
+        };
+        try
+        {
+            using (Process p = Process.Start(psi))
+            {
+                Task<string> output = p.StandardOutput.ReadToEndAsync();
+                p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(seconds * 1000))
+                {
+                    try { p.Kill(); }
+                    catch (Exception) { }
+                    return "";
+                }
+                return p.ExitCode == 0 ? output.Result.Trim() : "";
+            }
+        }
+        catch (Win32Exception) { return ""; }
+    }
+
+    // Runs in a console window the user sees and answers; waits for it. The window stays open if the command fails.
+    public static void Visible(string exe, string args)
+    {
+        using (Process p = Process.Start(new ProcessStartInfo("cmd.exe", "/c \"\"" + exe + "\" " + args + " || pause\"") { UseShellExecute = false }))
+            p.WaitForExit();
+    }
+
+    // Installs the site's CLI with winget if needed, then signs in with it.
+    public static void SignIn(Repo r)
+    {
+        string name = Auth.CliName(r), exe = Find(name);
+        if (exe == null)
+        {
+            Visible("winget", "install --id " + (r.Kind == "github" ? "GitHub.cli" : "GLab.GLab") + " -e --accept-source-agreements --accept-package-agreements");
+            exe = Find(name);
+            if (exe == null) return;
+        }
+        Visible(exe, (r.Kind == "github" ? "auth login --web -h " : "auth login -h ") + r.Host);
+    }
+}
+
+// The fallback when the API cannot be used: a hidden Claude Code, through MCP connectors, else gh/glab, else Claude in Chrome.
+static class Claude
+{
+    const string Tools = "mcp__claude_ai_gitlab mcp__claude_ai_GitLab mcp__gitlab mcp__github mcp__claude_ai_GitHub mcp__claude_ai_Atlassian_MCP "
+        + "mcp__claude_ai_Atlassian mcp__atlassian mcp__bitbucket mcp__claude-in-chrome \"Bash(gh:*)\" \"Bash(glab:*)\"";
+    const string How = "Get it with, in this order of preference: an MCP tool for this site if one is available (GitLab, GitHub or "
+        + "Atlassian/Bitbucket connector); else the gh or glab command line; else Claude in Chrome on the site's web pages.";
+
+    static string Ask(string prompt, int minutes)
+    {
+        var psi = new ProcessStartInfo("cmd.exe", "/c claude -p --no-session-persistence --model sonnet --chrome --allowedTools " + Tools)
+        {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = App.Home,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+        };
+        // Started from inside a Claude session, PR Watch inherits its private variables, which would change this Claude's behavior.
+        foreach (string name in psi.EnvironmentVariables.Keys.Cast<string>().ToList())
+            if (name.StartsWith("CLAUDE", StringComparison.OrdinalIgnoreCase)
+                && Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User) == null
+                && Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Machine) == null)
+                psi.EnvironmentVariables.Remove(name);
+        Directory.CreateDirectory(App.Home);
+        using (Process p = Process.Start(psi))
+        {
+            Task<string> output = p.StandardOutput.ReadToEndAsync(), errors = p.StandardError.ReadToEndAsync();
+            using (var input = new StreamWriter(p.StandardInput.BaseStream, new UTF8Encoding(false))) input.Write(prompt);
+            if (!p.WaitForExit(minutes * 60 * 1000))
+            {
+                using (Process kill = Process.Start(new ProcessStartInfo("taskkill.exe", "/T /F /PID " + p.Id) { CreateNoWindow = true, UseShellExecute = false }))
+                    kill.WaitForExit(10000);
+                throw new TimeoutException("Claude did not answer within " + minutes + " minutes.");
+            }
+            if (p.ExitCode != 0)
+            {
+                string error = errors.Result.Trim().Split('\n').Last().Trim();
+                throw new InvalidOperationException("claude failed" + (error.Length > 0 ? ": " + error : ". Is Claude Code installed and signed in?"));
+            }
+            return output.Result;
+        }
+    }
+
+    static object Json(string reply)
+    {
+        int a = reply.IndexOf('{'), b = reply.LastIndexOf('}');
+        if (a < 0 || b < a) throw new InvalidOperationException("Claude did not answer in JSON: " + (reply.Length > 200 ? reply.Substring(0, 200) + "…" : reply));
+        return J.Parse(reply.Substring(a, b - a + 1));
+    }
+
+    public static List<Pr> Poll(Repo r, List<Pr> before, Dictionary<int, string> closed)
+    {
+        string prompt = "You are the background reader of PR Watch. Repository: " + r.Url + " (" + r.Site + "). Read only: never comment, approve, "
+            + "merge or change anything.\n" + How + "\n\nReport the signed-in account (its login or username) as \"me\", then every OPEN pull/merge "
+            + "request with: number, title, url, source and target branch, author (login), createdAt and updatedAt (ISO 8601), draft, reviewers "
+            + "(logins of requested reviewers, assignees other than the author, and anyone who reviewed), approved (approved enough to merge), "
+            + "changesRequested (a reviewer currently requests changes), myApproved and myChangesRequested (the same, by me), ci (success, "
+            + "pending, failed or none, for the latest commit), conflicts, unresolved (open review threads), and events: every comment, approval "
+            + "and change request, with who (login), kind (comment, approve or changes) and at (ISO 8601).\n"
+            + (before.Count == 0 ? "" : "These were open last time: " + string.Join(", ", before.Select(p => p.Number)) + ". For each one not open "
+            + "anymore, report its state: merged or declined.\n")
+            + "\nAnswer with this JSON only, nothing else:\n{\"me\":\"login\",\"prs\":[{\"number\":1,\"title\":\"\",\"url\":\"\",\"source\":\"\",\"target\":\"\","
+            + "\"author\":\"\",\"createdAt\":\"\",\"updatedAt\":\"\",\"draft\":false,\"reviewers\":[],\"approved\":false,\"changesRequested\":false,"
+            + "\"myApproved\":false,\"myChangesRequested\":false,\"ci\":\"none\",\"conflicts\":false,\"unresolved\":0,\"events\":[{\"who\":\"\",\"kind\":\"comment\","
+            + "\"at\":\"\"}]}],\"closed\":[{\"number\":1,\"state\":\"merged\"}]}";
+        object o = Json(Ask(prompt, 15));
+        string me = J.S(o, "me");
+        var list = new List<Pr>();
+        foreach (object x in J.L(o, "prs"))
+        {
+            Pr p = r.NewPr(J.I(x, "number"));
+            p.Title = J.S(x, "title");
+            p.Url = J.S(x, "url") ?? r.Url;
+            p.Source = J.S(x, "source");
+            p.Target = J.S(x, "target");
+            p.Author = p.AuthorName = J.S(x, "author");
+            p.Created = J.T(x, "createdAt");
+            p.Updated = J.T(x, "updatedAt");
+            p.Draft = J.B(x, "draft");
+            p.ChangesRequested = J.B(x, "changesRequested");
+            p.Approved = J.B(x, "approved") && !p.ChangesRequested;
+            p.MyApproved = J.B(x, "myApproved");
+            p.MyChanges = J.B(x, "myChangesRequested");
+            p.Ci = J.S(x, "ci") ?? "none";
+            p.Conflicts = J.B(x, "conflicts");
+            p.Unresolved = J.I(x, "unresolved");
+            p.Mergeable = !p.Conflicts && (p.Ci == "success" || p.Ci == "none") && !p.Draft;
+            foreach (object e in J.L(x, "events")) p.Events.Add(new Ev { Who = J.S(e, "who"), Name = J.S(e, "who"), Kind = J.S(e, "kind"), At = J.T(e, "at") });
+            p.Place(me, J.L(x, "reviewers").Select(v => v as string));
+            list.Add(p);
+        }
+        foreach (object c in J.L(o, "closed")) closed[J.I(c, "number")] = J.S(c, "state");
+        return list;
+    }
+
+    public static void Merge(Repo r, Pr p, List<Pr> dependents)
+    {
+        string prompt = "Merge pull/merge request " + p.Ref() + " of " + r.Url + " (" + r.Site + "): " + p.Url + ", branch " + p.Source + " into "
+            + p.Target + ". It is approved and its checks pass.\n" + How + "\nSteps:\n1. Merge it with the repository's default merge method, "
+            + "without deleting its branch yet.\n2. "
+            + (dependents.Count == 0 ? "Find the open pull requests whose target branch is " + p.Source + " and change their target to " + p.Target
+                : "Open pull requests " + string.Join(", ", dependents.Select(d => d.Ref())) + " target " + p.Source + ": change their target to " + p.Target)
+            + ", unless the site already did.\n3. " + (p.SameRepo ? "Delete branch " + p.Source + "." : "Keep branch " + p.Source + ": it lives in a fork.")
+            + "\nChange nothing else. Answer with this JSON only, nothing else: {\"ok\":true,\"message\":\"what you did, or what failed\"}";
+        object o = Json(Ask(prompt, 10));
+        if (!J.B(o, "ok")) throw new InvalidOperationException(J.S(o, "message") ?? "Claude could not merge it.");
+    }
+}
+
+class PollResult
+{
+    public Watch Watch;
+    public List<Pr> Open; // null: nothing could be read
+    public Dictionary<int, string> Closed = new Dictionary<int, string>(); // PRs open last time and not anymore: merged, declined
+    public string Note; // why it failed
+    public bool NeedsAccess;
+}
+
+static class Poller
+{
+    // Reads one watched repository. before: its PRs that were shown last time, to learn how the missing ones ended.
+    public static PollResult Fetch(Dictionary<string, HostAuth> hosts, Watch w, List<Pr> before)
+    {
+        var result = new PollResult { Watch = w };
+        Repo r = null;
+        string source = null;
+        try
+        {
+            r = Repo.Parse(w.Url);
+            if (w.Mode == "claude")
+            {
+                result.Open = Claude.Poll(r, before, result.Closed);
+                return result;
+            }
+            string header = Auth.Header(hosts, r, out source);
+            if (header == null)
+            {
+                result.NeedsAccess = true;
+                string cli = Auth.CliName(r);
+                result.Note = "no token for " + r.Host + (cli == null ? "" : ": none saved, and " + cli + " gives none (not installed or not signed in)");
+                return result;
+            }
+            r.Api = new Api(header);
+            string me = r.Me();
+            List<Pr> open = r.Open(me);
+            foreach (Pr p in before)
+                if (!open.Any(o => o.Number == p.Number))
+                    try { result.Closed[p.Number] = r.StateOf(p.Number); }
+                    catch (ApiException) { } // asked again next time
+            result.Open = open;
+        }
+        catch (ApiException e)
+        {
+            result.NeedsAccess = e.NeedsAccess;
+            result.Note = e.Status == 404 ? r.Site + " says it does not exist, or the " + source + " cannot see it"
+                : e.NeedsAccess ? r.Site + " refused the " + source + ": " + e.Message : e.Message;
+        }
+        catch (Exception e) { result.Note = e.Message; }
+        return result;
+    }
+}
+
+static class Merger
+{
+    // Merges through the API; when its token may not, Claude does it. Returns what to tell the user.
+    public static string Run(Dictionary<string, HostAuth> hosts, Watch w, Pr p, List<Pr> dependents)
+    {
+        Repo r = Repo.Parse(p.Watch);
+        if (w == null || w.Mode != "claude")
+        {
+            string source, header = Auth.Header(hosts, r, out source);
+            if (header != null)
+            {
+                r.Api = new Api(header);
+                try { return r.Merge(p, dependents) ?? "Merged " + p.Repo + " " + p.Ref() + " into " + p.Target + "."; }
+                catch (ApiException e) { if (!e.NeedsAccess) throw; } // this token may not merge: Claude tries
+            }
+        }
+        Claude.Merge(r, p, dependents);
+        return "Claude merged " + p.Repo + " " + p.Ref() + " into " + p.Target + ".";
+    }
+}
+
+// When to pop up. Each PR is told about once per thing, and at most once per 30 minutes; what comes meanwhile waits.
+static class Notify
+{
+    public static readonly TimeSpan Gap = TimeSpan.FromMinutes(30), Stale = TimeSpan.FromMinutes(30);
+    static readonly TimeSpan[] Unassigned = { TimeSpan.FromHours(1), TimeSpan.FromHours(4), TimeSpan.FromDays(1) };
+    static readonly string[] UnassignedText = { null, "no reviewer for over 1 hour", "no reviewer for over 4 hours", "no reviewer for over a day" };
+
+    public static DateTime Newest(IEnumerable<Ev> events) { return events.Select(e => e.At).DefaultIfEmpty(DateTime.MinValue).Max(); }
+    public static DateTime Activity(Pr p) { return new[] { p.Created, p.Updated, Newest(p.Events) }.Max(); }
+
+    // A PR seen for the first time: what happened before PR Watch saw it raises nothing.
+    public static void Seed(Pr p, DateTime now)
+    {
+        p.SeenEventAt = Newest(p.Events);
+        if (now - Activity(p) >= Stale) p.StaleFor = Activity(p);
+    }
+
+    public static void Carry(Pr from, Pr to)
+    {
+        to.NotifiedAt = from.NotifiedAt;
+        to.SeenEventAt = from.SeenEventAt;
+        to.StaleFor = from.StaleFor;
+        to.UnassignedLevel = from.UnassignedLevel;
+    }
+
+    // What to tell the user about p now, or null. Marks what it tells, and what a switched-off setting skips.
+    public static string Check(Pr p, Settings s, DateTime now)
+    {
+        if (p.State != "open") return null;
+        string group = p.Group();
+        if (group == "unassigned")
+        {
+            int level = Unassigned.Count(t => now - p.Created >= t);
+            if (level <= p.UnassignedLevel) return null;
+            p.UnassignedLevel = level;
+            return s.NotifyUnassigned ? UnassignedText[level] : null;
+        }
+        if (group == null || now - p.NotifiedAt < Gap) return null;
+        string message = null;
+        var news = p.Events.Where(e => e.At > p.SeenEventAt).ToList();
+        if (news.Count > 0)
+        {
+            p.SeenEventAt = Newest(news);
+            if (group == "author" && s.NotifyReviews) message = Summary(news.Where(e => e.Who != p.Me));
+            if (group == "assigned" && s.NotifyReplies)
+            {
+                DateTime mine = Newest(p.Events.Where(e => e.Who == p.Me));
+                if (mine > DateTime.MinValue && news.Any(e => e.Who == p.Author && e.Kind == "comment" && e.At > mine))
+                    message = (p.AuthorName ?? p.Author) + " replied to your review";
+            }
+        }
+        if (message == null && s.NotifyStale)
+        {
+            DateTime last = Activity(p);
+            if (now - last >= Stale && p.StaleFor < last)
+            {
+                p.StaleFor = last;
+                message = "no activity for 30 minutes";
+            }
+        }
+        if (message != null) p.NotifiedAt = now;
+        return message;
+    }
+
+    static string Summary(IEnumerable<Ev> events)
+    {
+        string text = string.Join("; ", events.GroupBy(e => e.Kind).OrderBy(g => g.Key == "changes" ? 0 : g.Key == "approve" ? 1 : 2).Select(g =>
+            string.Join(", ", g.Select(e => e.Name ?? e.Who).Distinct()) + (g.Key == "changes" ? " requested changes" : g.Key == "approve" ? " approved" : " commented")));
+        return text.Length == 0 ? null : text;
+    }
+}
+
+// The state icon of a PR, and why.
+static class Look
+{
+    // author: ready (approved, checks passed, no conflict: blinks), approved (but not ready), waiting (no review yet), changes.
+    // assigned: pending (your review), reviewed. Others: null.
+    public static string Icon(Pr p)
+    {
+        if (p.State != "open") return null;
+        string group = p.Group();
+        if (group == "author") return p.ChangesRequested ? "changes" : p.Approved ? (p.Mergeable ? "ready" : "approved") : "waiting";
+        if (group == "assigned") return Reviewed(p) ? "reviewed" : "pending";
+        return null;
+    }
+
+    // Approved; or commented or requested changes, and the author has not answered since.
+    public static bool Reviewed(Pr p)
+    {
+        if (p.MyApproved) return true;
+        DateTime mine = Notify.Newest(p.Events.Where(e => e.Who == p.Me)), author = Notify.Newest(p.Events.Where(e => e.Who == p.Author));
+        return (p.MyChanges || mine > DateTime.MinValue) && author <= mine;
+    }
+
+    public static string Explain(string icon, Pr p)
+    {
+        switch (icon)
+        {
+            case "ready": return "Approved, checks passed, no conflict: ready to merge. Right-click to merge it.";
+            case "approved":
+                return "Approved, but " + (p.Conflicts ? "it has conflicts" : p.Ci == "pending" ? "checks are still running" : p.Ci == "failed" ? "checks failed"
+                    : p.Draft ? "it is a draft" : "it cannot be merged yet") + ".";
+            case "waiting": return p.Draft ? "Draft, not reviewed yet." : "Not reviewed yet.";
+            case "changes": return "Changes requested.";
+            case "pending": return "Waiting for your review.";
+            case "reviewed": return "You reviewed it.";
+        }
+        return null;
+    }
+
+    public static string Age(TimeSpan t)
+    {
+        if (t.TotalDays >= 1) return (int)t.TotalDays + "d " + t.Hours + "h";
+        if (t.TotalHours >= 1) return (int)t.TotalHours + "h " + t.Minutes + "m";
+        return Math.Max(0, (int)t.TotalMinutes) + "m";
+    }
+}
+
+// Opening a PR brings forward a browser tab already showing it (found with UI Automation), or opens a new one.
+static class Browser
+{
+    delegate bool WindowProc(IntPtr window, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumWindows(WindowProc proc, IntPtr data);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr window);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int command);
+    static readonly string[] Browsers = { "chrome", "msedge", "brave", "vivaldi", "opera", "firefox", "chromium", "arc" };
+
+    public static void Open(Pr p)
+    {
+        try { if (Focus(p)) return; }
+        catch (Exception) { } // UI Automation can fail on a busy browser: a new tab then
+        Process.Start(new ProcessStartInfo(p.Url) { UseShellExecute = true });
+    }
+
+    static bool Focus(Pr p)
+    {
+        var windows = new List<IntPtr>();
+        var isBrowser = new Dictionary<uint, bool>();
+        EnumWindows((h, data) =>
+        {
+            if (!IsWindowVisible(h) || GetWindowTextLength(h) == 0) return true;
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            bool yes;
+            if (!isBrowser.TryGetValue(pid, out yes))
+            {
+                try { using (Process proc = Process.GetProcessById((int)pid)) yes = Browsers.Contains(proc.ProcessName.ToLowerInvariant()); }
+                catch (ArgumentException) { yes = false; } // gone
+                isBrowser[pid] = yes;
+            }
+            if (yes) windows.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        foreach (IntPtr h in windows)
+        {
+            AutomationElement tab = FindTab(AutomationElement.FromHandle(h), p, 0);
+            if (tab == null) continue;
+            object pattern;
+            if (tab.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern)) ((SelectionItemPattern)pattern).Select();
+            else if (tab.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) ((InvokePattern)pattern).Invoke();
+            else continue;
+            if (IsIconic(h)) ShowWindow(h, 9); // SW_RESTORE
+            SetForegroundWindow(h);
+            return true;
+        }
+        return false;
+    }
+
+    // Tabs sit in the browser's own bars: page content (documents) is large and never holds them, so it is skipped.
+    static AutomationElement FindTab(AutomationElement e, Pr p, int depth)
+    {
+        if (depth > 14) return null;
+        TreeWalker walker = TreeWalker.ControlViewWalker;
+        for (AutomationElement c = walker.GetFirstChild(e); c != null; c = walker.GetNextSibling(c))
+        {
+            ControlType type = c.Current.ControlType;
+            if (type == ControlType.Document) continue;
+            if (type == ControlType.TabItem)
+            {
+                if (Matches(c.Current.Name, p)) return c;
+                continue;
+            }
+            AutomationElement found = FindTab(c, p, depth + 1);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    // Tab titles: GitHub "Title by x · Pull Request #12 · ...", GitLab "Title (!12) · ...", Bitbucket "... #12: Title ...".
+    public static bool Matches(string tab, Pr p)
+    {
+        if (string.IsNullOrEmpty(tab) || string.IsNullOrEmpty(p.Title)) return false;
+        string title = p.Title.Length > 50 ? p.Title.Substring(0, 50) : p.Title;
+        return tab.IndexOf(title, StringComparison.OrdinalIgnoreCase) >= 0 && Regex.IsMatch(tab, "[#!]" + p.Number + @"(?!\d)");
+    }
+}
+
+// The latest GitHub release and, for a dev build (the repo it was built from is on this PC), that repo's newest build.
+// The newest one that beats the running copy takes its place: a running exe can be renamed, not overwritten.
+static class Updater
+{
+    const string Repo = "SunlayGGX/PRWatch"; // releases are tagged v<version> and carry PRWatch.exe
+    public static readonly string Current = BuildInfo.Version + "+" + BuildInfo.Built;
+    public static bool IsDev { get { return Directory.Exists(BuildInfo.Source); } }
+
+    public class Found { public string Stamp, From, Url, File; } // Url: download it; File: copy it
+
+    // Newest update, or null. note says what could not be checked.
+    public static Found Check(out string note)
+    {
+        note = null;
+        var all = new List<Found>();
+        try { all.Add(Latest()); }
+        catch (Exception e) { note = "GitHub could not be checked: " + e.Message; } // offline, rate limited...
+        string build = Path.Combine(BuildInfo.Source, "build", "PRWatch.exe");
+        if (IsDev && File.Exists(build) && !string.Equals(Path.GetFullPath(build), App.Exe, StringComparison.OrdinalIgnoreCase))
+            all.Add(new Found { Stamp = FileVersionInfo.GetVersionInfo(build).ProductVersion, From = "the dev build in " + Path.GetDirectoryName(build), File = build });
+        Found best = null;
+        foreach (Found f in all)
+            if (f != null && Newer(f.Stamp, best == null ? Current : best.Stamp)) best = f;
+        return best;
+    }
+
+    static WebClient Client()
+    {
+        ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+        var web = new WebClient();
+        web.Headers[HttpRequestHeader.UserAgent] = "PRWatch";
+        return web;
+    }
+
+    static Found Latest()
+    {
+        string json;
+        using (WebClient web = Client())
+            try { json = web.DownloadString("https://api.github.com/repos/" + Repo + "/releases/latest"); }
+            catch (WebException e)
+            {
+                var r = e.Response as HttpWebResponse;
+                if (r != null && r.StatusCode == HttpStatusCode.NotFound) return null; // no release yet
+                throw;
+            }
+        object release = J.Parse(json);
+        object asset = J.L(release, "assets").FirstOrDefault(a => J.S(a, "name") == "PRWatch.exe");
+        string tag = J.S(release, "tag_name");
+        return asset == null ? null : new Found { Stamp = tag.TrimStart('v'), From = "GitHub (" + tag + ")", Url = J.S(asset, "browser_download_url") };
+    }
+
+    // Stamps are "<version>+<UTC build time>": by version, then build time. A release tag has no build time, so it loses a tie.
+    public static bool Newer(string stamp, string than)
+    {
+        string[] a = (stamp ?? "").Split('+'), b = than.Split('+');
+        Version va, vb;
+        if (!Version.TryParse(a[0], out va) || !Version.TryParse(b[0], out vb)) return false;
+        if (va != vb) return va > vb;
+        return string.CompareOrdinal(a.Length > 1 ? a[1] : "", b.Length > 1 ? b[1] : "") > 0;
+    }
+
+    // Puts the update in place of the running exe; the caller restarts. Main deletes the old copy on a later start.
+    public static void Install(Found f)
+    {
+        string exe = App.Exe, fresh = exe + ".new", old = exe + ".old";
+        if (f.Url != null) using (WebClient web = Client()) web.DownloadFile(f.Url, fresh);
+        else File.Copy(f.File, fresh, true);
+        if (!Newer(FileVersionInfo.GetVersionInfo(fresh).ProductVersion, Current)) // a broken download or mislabeled release
+        {
+            File.Delete(fresh);
+            throw new InvalidOperationException("the downloaded file is not a newer PR Watch");
+        }
+        File.Delete(old);
+        File.Move(exe, old);
+        try { File.Move(fresh, exe); }
+        catch (Exception) { File.Move(old, exe); throw; }
+    }
+}
+
+static class SelfTest
+{
+    // build.ps1 runs "PRWatch.exe /selftest" and fails the build on a non-zero exit code; failures are printed.
+    public static int Run()
+    {
+        var fails = new List<string>();
+        Action<bool, string> check = (ok, what) => { if (!ok) fails.Add(what); };
+        try { Ui.Resources(); }
+        catch (Exception e) { fails.Add("styles: " + e.Message); }
+
+        Repo a = Repo.Parse("https://github.com/owner/repo/pulls?q=1"), b = Repo.Parse("https://gitlab.com/group/sub/project/-/merge_requests/3"),
+            c = Repo.Parse("https://bitbucket.org/ws/repo/pull-requests/");
+        check(a.Kind == "github" && a.Slug == "owner/repo" && a.Url == "https://github.com/owner/repo", "github url");
+        check(b.Kind == "gitlab" && b.Slug == "group/sub/project", "gitlab url");
+        check(c.Kind == "bitbucket" && c.Slug == "ws/repo", "bitbucket url");
+        try { Repo.Parse("git@github.com:o/r.git"); fails.Add("ssh address accepted"); }
+        catch (FormatException) { }
+
+        // alice wrote it; bob commented, alice answered; carol approved; one thread open; checks green.
+        string node = "{\"number\":7,\"title\":\"Fix it\",\"url\":\"u\",\"isDraft\":false,\"createdAt\":\"2026-01-01T10:00:00Z\",\"updatedAt\":\"2026-01-01T12:00:00Z\","
+            + "\"headRefName\":\"fix\",\"baseRefName\":\"main\",\"isCrossRepository\":false,\"mergeable\":\"MERGEABLE\",\"reviewDecision\":null,"
+            + "\"author\":{\"login\":\"alice\"},\"assignees\":{\"nodes\":[]},\"reviewRequests\":{\"nodes\":[{\"requestedReviewer\":{\"login\":\"bob\"}}]},"
+            + "\"latestOpinionatedReviews\":{\"nodes\":[{\"author\":{\"login\":\"carol\"},\"state\":\"APPROVED\"}]},"
+            + "\"reviews\":{\"nodes\":[{\"author\":{\"login\":\"bob\"},\"state\":\"COMMENTED\",\"submittedAt\":\"2026-01-01T11:00:00Z\"}]},"
+            + "\"comments\":{\"nodes\":[{\"author\":{\"login\":\"alice\"},\"createdAt\":\"2026-01-01T11:30:00Z\"}]},"
+            + "\"reviewThreads\":{\"nodes\":[{\"isResolved\":false,\"comments\":{\"nodes\":[]}},{\"isResolved\":true,\"comments\":{\"nodes\":[]}}]},"
+            + "\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"SUCCESS\"}}}]}}";
+        var gh = (GitHubRepo)a;
+        Pr asBob = gh.Read(J.Parse(node), "bob", "SQUASH"), asAlice = gh.Read(J.Parse(node), "alice", "SQUASH");
+        check(asBob.Group() == "assigned" && asBob.Unresolved == 1 && asBob.Approved && asBob.Ci == "success" && Look.Icon(asBob) == "pending", "github reviewer view");
+        check(asAlice.Group() == "author" && Look.Icon(asAlice) == "ready" && asAlice.Ref() == "#7", "github author view");
+
+        var s = new Settings();
+        DateTime t0 = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+        var n = new Pr { Number = 1, Author = "me", Me = "me", IsAuthor = true, Created = t0, Updated = t0 };
+        Notify.Seed(n, t0);
+        check(Notify.Check(n, s, t0) == null, "quiet at first sight");
+        n.Events.Add(new Ev { Who = "rev", Name = "Rev", Kind = "approve", At = t0.AddMinutes(1) });
+        check(Notify.Check(n, s, t0.AddMinutes(2)) == "Rev approved", "approval told");
+        n.Events.Add(new Ev { Who = "rev", Name = "Rev", Kind = "comment", At = t0.AddMinutes(3) });
+        check(Notify.Check(n, s, t0.AddMinutes(4)) == null, "30 minute gap");
+        check(Notify.Check(n, s, t0.AddMinutes(33)) == "Rev commented", "told after the gap");
+        check(Notify.Check(n, s, t0.AddMinutes(64)) == "no activity for 30 minutes", "stale told");
+        check(Notify.Check(n, s, t0.AddMinutes(200)) == null, "stale told once");
+
+        var r2 = new Pr { Author = "au", AuthorName = "Au", Me = "me", IsReviewer = true, HasReviewers = true, Created = t0, Updated = t0 };
+        r2.Events.Add(new Ev { Who = "me", Kind = "comment", At = t0.AddMinutes(1) });
+        check(Look.Icon(r2) == "reviewed", "commented is reviewed");
+        Notify.Seed(r2, t0.AddMinutes(2));
+        r2.Events.Add(new Ev { Who = "au", Kind = "comment", At = t0.AddMinutes(5) });
+        check(Notify.Check(r2, s, t0.AddMinutes(6)) == "Au replied to your review", "reply told");
+        check(Look.Icon(r2) == "pending", "a reply asks for review again");
+
+        var u = new Pr { Author = "x", Me = "me", Created = t0 };
+        check(Notify.Check(u, s, t0.AddMinutes(59)) == null && Notify.Check(u, s, t0.AddMinutes(61)) == "no reviewer for over 1 hour"
+            && Notify.Check(u, s, t0.AddHours(2)) == null && Notify.Check(u, s, t0.AddHours(5)) == "no reviewer for over 4 hours"
+            && Notify.Check(u, s, t0.AddDays(2)) == "no reviewer for over a day", "unassigned steps");
+        var mine = new Pr { Author = "me", Me = "me", IsAuthor = true, Created = t0, Updated = t0 };
+        check(!(Notify.Check(mine, s, t0.AddDays(2)) ?? "").StartsWith("no reviewer"), "own PR is never unassigned");
+
+        var icon = new Pr { Author = "me", Me = "me", IsAuthor = true, Approved = true, Ci = "pending" };
+        check(Look.Icon(icon) == "approved", "approved, checks running");
+        icon.Mergeable = true;
+        check(Look.Icon(icon) == "ready", "ready");
+        icon.ChangesRequested = true;
+        check(Look.Icon(icon) == "changes", "changes win");
+        check(Look.Age(TimeSpan.FromMinutes(5)) == "5m" && Look.Age(TimeSpan.FromMinutes(130)) == "2h 10m" && Look.Age(TimeSpan.FromHours(50)) == "2d 2h", "ages");
+        check(Browser.Matches("Fix it by alice · Pull Request #7 · owner/repo", asAlice) && !Browser.Matches("Fix it · Pull Request #70", asAlice), "tab match");
+
+        check(Updater.Newer("1.2.0", "1.1.9+20261202T000000Z") && Updater.Newer("1.1.0+20261203T000000Z", "1.1.0+20261202T000000Z")
+            && !Updater.Newer("1.1.0", "1.1.0+20261202T000000Z") && !Updater.Newer(null, "1.0.0"), "update order");
+
+        var st = new State();
+        st.Open.Add(n);
+        st.LastPoll["x"] = t0;
+        State back = J.Parse<State>(J.Write(st));
+        check(back.Open[0].Events.Count == 2 && back.Open[0].SeenEventAt == n.SeenEventAt && back.LastPoll["x"] == t0, "state round trip");
+
+        foreach (string f in fails) Console.WriteLine("FAIL " + f);
+        Console.WriteLine(fails.Count == 0 ? "self-test passed" : fails.Count + " failed");
+        return fails.Count == 0 ? 0 : 1;
+    }
+}
