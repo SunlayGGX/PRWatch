@@ -43,14 +43,43 @@ Paste a repository's web address in Settings. PR Watch reads it:
 1. through the site's API, with the first login that works, in this order: a token saved in Settings (encrypted for your Windows
    account with DPAPI), git's saved login for the host (what `git push` uses, asked with `git credential fill`, never prompting),
    the sign-in of `gh` (GitHub CLI) or `glab` (GitLab CLI). Git logins that come from SSH keys can't be used, and GitLab's Git
-   Credential Manager login is limited to push and pull, so GitLab usually needs `glab` or a token. Tokens: GitHub classic token with `repo`; GitLab personal access token with `api`;
-   Bitbucket: an Atlassian API token (scopes `read:user`, `read:repository`, `write:repository`, `read:pullrequest`,
-   `write:pullrequest` for Bitbucket) plus your Atlassian email.
+   Credential Manager login is limited to push and pull, so GitLab usually needs `glab` or a token (see *Tokens* below).
 2. When that fails, the *Access* dialog says why and offers: sign in with `gh`/`glab` (installed with winget if missing), paste a
    token, or let Claude read it.
 3. **Claude**: a hidden `claude -p` (Claude Code, model Sonnet) reads it through your MCP connectors, else `gh`/`glab`, else Claude
    in Chrome. It costs tokens, so it runs every 30 minutes (Settings) and only while you use the PC (input in the last 5 minutes).
    Merging also falls back to Claude when the token may not merge.
+
+### Tokens
+
+Only needed when none of your logins works. Make a *personal* token: project, group, repository and workspace tokens act as a
+bot account, so PR Watch could not tell which pull requests are yours. PR Watch stores it encrypted for your Windows account. In
+the *Access* dialog, *Open the token page* opens the right page, and *How to create one, step by step* walks you through it. A
+token never grants more than your account has: merging also needs your account to be allowed to merge in that repository.
+
+**GitHub**: Settings > Developer settings > Personal access tokens > Tokens (classic) > Generate new token (classic).
+- Note: `PR Watch`. Expiration: your choice (GitHub emails you before it ends).
+- Scopes: `repo` only (its sub-boxes tick with it). Leave every other scope empty.
+- Organization with single sign-on: *Configure SSO* next to the token, then *Authorize*.
+- Fine-grained token instead, if your organization requires one: Resource owner: the account or organization that owns the
+  repositories. Repository access: the repositories you watch. Repository permissions: *Pull requests* Read and write, *Contents*
+  Read and write (merge, delete the branch), *Commit statuses* Read-only, *Checks* Read-only (*Metadata* Read-only comes by
+  itself). The organization may have to approve it before it works.
+
+**GitLab** (gitlab.com or your own server): avatar > Edit profile > Personal access tokens > Add new token.
+- Name: `PR Watch`. Expiration date: up to a year (your server may allow less).
+- Scopes: `api` only. Leave every other scope empty. `read_api` alone would read but not merge.
+
+**Bitbucket Cloud**: Atlassian account settings > Security > Create and manage API tokens > *Create API token with scopes*
+(not the plain *Create API token*).
+- Name: `PR Watch`. Expiry: up to a year. App: *Bitbucket*.
+- Scopes, these five only:
+  - `read:user:bitbucket`: who you are
+  - `read:repository:bitbucket`: checks and conflicts
+  - `write:repository:bitbucket`: delete the branch after a merge
+  - `read:pullrequest:bitbucket`: pull requests and comments
+  - `write:pullrequest:bitbucket`: merge and retarget
+- Enter it in PR Watch with the email of your Atlassian account: Bitbucket's API takes the two together.
 
 Checks run every 15 minutes through the API (Settings; *Check automatically* turns them off; the refresh button checks now).
 
@@ -82,7 +111,7 @@ the defaults). A release is tagged `v<version>` and carries `PRWatchSetup.exe` a
 Other switches: `PRWatch.exe /poll <url>` prints what one repository reads as (output redirected), `PRWatch.exe /demo <folder>`
 draws the panel with sample data to `panel.png` and `settings.png`.
 
-## Limits (0.0.2)
+## Limits (0.0.3)
 
 - Bitbucket Server / Data Center is not read through its API (Claude can read it).
 - First 50 open pull requests per GitHub repository, 100 per GitLab project.

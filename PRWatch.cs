@@ -21,6 +21,10 @@ using System.Web.Script.Serialization;
 using System.Windows.Automation;
 using Microsoft.Win32;
 
+// csc alone sets no target framework, so .NET would run PR Watch in its 4.0 compatibility mode: Uri turns %2F into "/" (GitLab
+// answers 404 for group%2Fproject) and TLS stays old. Declaring 4.8 turns the current behavior on.
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
+
 class Ev { public string Who, Name, Kind; public DateTime At; } // Kind: comment, approve or changes (requested)
 
 class Pr
@@ -724,9 +728,35 @@ static class Auth
 
     public static string TokenNeeds(Repo r)
     {
-        if (r.Kind == "github") return "A classic token with the repo scope.";
-        if (r.Kind == "gitlab") return "A personal access token with the api scope.";
-        return "An Atlassian API token with scopes for Bitbucket: read:user, read:repository, write:repository, read:pullrequest, write:pullrequest. Bitbucket needs your Atlassian account email with it.";
+        // Personal tokens only: project, group, repository and workspace tokens act as a bot, so "mine" would mean nothing.
+        if (r.Kind == "github") return "A personal access token (classic) with the repo scope.";
+        if (r.Kind == "gitlab") return "A personal access token (not a project or group token) with the api scope.";
+        return "An Atlassian API token (not a repository or workspace token) with five Bitbucket scopes, and the email of your Atlassian account.";
+    }
+
+    // How to make that token, step by step; "Open the token page" is the link next to it.
+    public static string[] TokenSteps(Repo r)
+    {
+        if (r.Kind == "github") return new[] {
+            "Click Open the token page: GitHub opens New personal access token (classic), with the note PR Watch and the repo scope already filled in.",
+            "Expiration: your choice; GitHub emails you before it ends.",
+            "Scopes: tick repo only. Its sub-boxes tick with it. Leave every other scope empty: PR Watch needs nothing else.",
+            "Click Generate token at the bottom of the page, then copy the token (it starts with ghp_). GitHub shows it only once.",
+            "If your organization uses single sign-on (SSO), click Configure SSO next to the token, then Authorize for that organization.",
+            "Paste it below and click Save token." };
+        if (r.Kind == "gitlab") return new[] {
+            "Click Open the token page: GitLab opens Personal access tokens, with the name PR Watch and the api scope already filled in. If no form shows, click Add new token.",
+            "Expiration date: up to a year from today (your GitLab may allow less).",
+            "Scopes: tick api only. Leave every other scope empty: api covers reading and merging. read_api alone could read but not merge.",
+            "Click the Create button at the bottom of the form, then copy the token (it starts with glpat-). GitLab shows it only once.",
+            "Paste it below and click Save token." };
+        return new[] {
+            "Click Open the token page and sign in with the Atlassian account you use on Bitbucket.",
+            "Click Create API token with scopes (not the plain Create API token). Name: PR Watch. Expiry: up to a year. Click Next.",
+            "App: choose Bitbucket and click Next.",
+            "Scopes: tick these five only, then click Next and Create token:\nread:user:bitbucket  (who you are)\nread:repository:bitbucket  (checks, conflicts)\nwrite:repository:bitbucket  (delete the branch after a merge)\nread:pullrequest:bitbucket  (pull requests, comments)\nwrite:pullrequest:bitbucket  (merge, retarget)",
+            "Copy the token. Atlassian shows it only once.",
+            "Below, enter the email you sign in to Atlassian with, paste the token, and click Save token." };
     }
 }
 
@@ -1289,6 +1319,8 @@ static class SelfTest
         Repo a = Repo.Parse("https://github.com/owner/repo/pulls?q=1"), b = Repo.Parse("https://gitlab.com/group/sub/project/-/merge_requests/3"),
             c = Repo.Parse("https://bitbucket.org/ws/repo/pull-requests/");
         check(a.Kind == "github" && a.Slug == "owner/repo" && a.Url == "https://github.com/owner/repo", "github url");
+        // GitLab project paths travel as group%2Fproject: the legacy .NET 4.0 Uri would turn them back into slashes (404)
+        check(WebRequest.Create("https://gitlab.com/api/v4/projects/group%2Fproject").RequestUri.AbsoluteUri.EndsWith("group%2Fproject"), "uri keeps %2F");
         check(b.Kind == "gitlab" && b.Slug == "group/sub/project", "gitlab url");
         check(c.Kind == "bitbucket" && c.Slug == "ws/repo", "bitbucket url");
         try { Repo.Parse("git@github.com:o/r.git"); fails.Add("ssh address accepted"); }

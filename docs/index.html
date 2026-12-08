@@ -91,6 +91,9 @@ h2 { font-size: clamp(1.7rem, 3vw, 2.3rem); letter-spacing: -.025em; margin: 0 0
 .steps li { counter-increment: step; background: var(--raised); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px 16px 58px; position: relative; color: var(--soft); }
 .steps li::before { content: counter(step); position: absolute; left: 18px; top: 15px; width: 26px; height: 26px; border-radius: 50%; background: var(--hover); color: var(--text); display: grid; place-items: center; font-size: .85rem; font-weight: 600; }
 .steps b { color: var(--text); }
+.card ul { margin: .7em 0 0; padding-left: 1.1em; color: var(--sub); font-size: .95rem; }
+.card li { margin: .3em 0; }
+.card li b { color: var(--text); font-weight: 600; }
 
 footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--sub); font-size: .9rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
 @media (max-width: 900px) { .hero { grid-template-columns: 1fr; } .shots { height: 560px; } .shots .back { display: none; } .shots .front { left: 50%; right: auto; transform: translateX(-50%); } }
@@ -105,6 +108,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
       <a href="#icons">Icons</a>
       <a href="#popups">Popups</a>
       <a href="#access">Access</a>
+      <a href="#tokens">Tokens</a>
       <a href="https://github.com/SunlayGGX/PRWatch"><svg class="gh" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
     </div>
   </nav>
@@ -120,7 +124,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
         <a class="btn primary" href="https://github.com/SunlayGGX/PRWatch/releases/latest/download/PRWatchSetup.exe">Download for Windows</a>
         <a class="btn ghost" href="https://github.com/SunlayGGX/PRWatch">View the source</a>
       </div>
-      <p class="meta"><span class="tag">v0.0.2</span><span>Windows 10 / 11</span><span>Free</span><span>About 200 KB</span><span>Updates itself</span></p>
+      <p class="meta"><span class="tag">v0.0.3</span><span>Windows 10 / 11</span><span>Free</span><span>About 200 KB</span><span>Updates itself</span></p>
     </div>
     <div class="shots" aria-label="Screenshots">
       <img class="back" src="settings.png" alt="PR Watch settings: watched repositories, popups, check intervals">
@@ -184,6 +188,36 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
   </ol>
 </div></section>
 
+<section id="tokens"><div class="wrap">
+  <h2>Which token, which boxes</h2>
+  <p class="intro">Only needed when none of your logins works. Make a <b>personal</b> token: project, group, repository and workspace tokens act as a bot, so PR Watch could not tell which pull requests are yours.
+    In the Access dialog, <i>Open the token page</i> opens the right page and <i>How to create one, step by step</i> walks you through it. A token never grants more than your account has: merging also needs your account to be allowed to merge.</p>
+  <div class="grid">
+    <div class="card"><h3>GitHub</h3>
+      <p>Settings &gt; Developer settings &gt; Personal access tokens &gt; Tokens (classic) &gt; Generate new token (classic).</p>
+      <ul>
+        <li><b>Note:</b> <code>PR Watch</code>. <b>Expiration:</b> your choice.</li>
+        <li><b>Scopes:</b> <code>repo</code> only (its sub-boxes tick with it). Nothing else.</li>
+        <li><b>Single sign-on:</b> <i>Configure SSO</i> next to the token, then <i>Authorize</i>.</li>
+        <li><b>Fine-grained instead:</b> your repositories; <i>Pull requests</i> and <i>Contents</i> Read and write; <i>Commit statuses</i> and <i>Checks</i> Read-only. Your organization may have to approve it.</li>
+      </ul></div>
+    <div class="card"><h3>GitLab</h3>
+      <p>Avatar &gt; Edit profile &gt; Personal access tokens &gt; Add new token. On your own server, the same page there.</p>
+      <ul>
+        <li><b>Name:</b> <code>PR Watch</code>. <b>Expiration:</b> up to a year.</li>
+        <li><b>Scopes:</b> <code>api</code> only. Nothing else.</li>
+        <li><code>read_api</code> alone would read but not merge.</li>
+      </ul></div>
+    <div class="card"><h3>Bitbucket Cloud</h3>
+      <p>Atlassian account settings &gt; Security &gt; API tokens &gt; <i>Create API token with scopes</i>. App: Bitbucket.</p>
+      <ul>
+        <li><b>Name:</b> <code>PR Watch</code>. <b>Expiry:</b> up to a year.</li>
+        <li><b>Scopes,</b> these five only: <code>read:user:bitbucket</code>, <code>read:repository:bitbucket</code>, <code>write:repository:bitbucket</code>, <code>read:pullrequest:bitbucket</code>, <code>write:pullrequest:bitbucket</code>.</li>
+        <li>Enter it with the <b>email</b> of your Atlassian account.</li>
+      </ul></div>
+  </div>
+</div></section>
+
 <section id="install"><div class="wrap">
   <h2>Install it and forget it</h2>
   <div class="grid">
@@ -195,7 +229,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
 </div></section>
 
 <div class="wrap"><footer>
-  <span>PR Watch 0.0.2 · by SunlayGGX</span>
+  <span>PR Watch 0.0.3 · by SunlayGGX</span>
   <span><a href="https://github.com/SunlayGGX/PRWatch/releases">Releases</a> · <a href="https://github.com/SunlayGGX/PRWatch/issues">Issues</a></span>
 </footer></div>
 </body>

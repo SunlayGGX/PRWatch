@@ -111,6 +111,39 @@ static class Ui
 
     public static string Spaced(string text) { return string.Join(" ", text.ToCharArray()); }
 
+    // How to create a token on r's site, numbered steps behind a link (shown at once when open).
+    public static UIElement TokenHelp(Repo r, bool open)
+    {
+        var steps = new StackPanel { Margin = new Thickness(0, 4, 0, 6), Visibility = open ? Visibility.Visible : Visibility.Collapsed };
+        string[] list = Auth.TokenSteps(r);
+        for (int i = 0; i < list.Length; i++)
+        {
+            var row = new Grid { Margin = new Thickness(0, 3, 0, 3) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(20) });
+            row.ColumnDefinitions.Add(new ColumnDefinition());
+            var number = T((i + 1) + ".", 12.5, Accent, true);
+            number.VerticalAlignment = VerticalAlignment.Top;
+            row.Children.Add(number);
+            var text = Para(list[i], Sub, 12.5);
+            text.Margin = new Thickness(0);
+            Grid.SetColumn(text, 1);
+            row.Children.Add(text);
+            steps.Children.Add(row);
+        }
+        var toggle = new Button { Style = (Style)Application.Current.FindResource("Link"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, 4) };
+        Action label = () => toggle.Content = steps.Visibility == Visibility.Visible ? "Hide the steps" : "How to create one, step by step";
+        label();
+        toggle.Click += delegate
+        {
+            steps.Visibility = steps.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+            label();
+        };
+        var panel = new StackPanel();
+        panel.Children.Add(toggle);
+        panel.Children.Add(steps);
+        return panel;
+    }
+
     public static TextBlock Caption(string text)
     {
         var t = T(Spaced(text), 11, Sub, true);
@@ -1169,10 +1202,12 @@ class MainWindow : Window
         }
         content.Children.Add(Ui.Caption(cli != null ? "OR PASTE A TOKEN" : "PASTE A TOKEN"));
         var how = Ui.Para(Auth.TokenNeeds(r) + " ", Ui.Sub, 12.5);
-        var link = new Hyperlink(new Run("Create one")) { Foreground = Ui.Blue };
+        var link = new Hyperlink(new Run("Open the token page")) { Foreground = Ui.Blue };
         link.Click += delegate { Process.Start(new ProcessStartInfo(Auth.TokenPage(r)) { UseShellExecute = true }); };
         how.Inlines.Add(link);
+        how.Margin = new Thickness(0, 0, 0, 2);
         content.Children.Add(how);
+        content.Children.Add(Ui.TokenHelp(r, false));
         TextBox email = null;
         if (r.Kind == "bitbucket")
         {
@@ -1255,13 +1290,20 @@ static class Demo
         Save(main, Path.Combine(folder, "panel.png"));
         main.ShowSettingsPage(true);
         Save(main, Path.Combine(folder, "settings.png"));
+        foreach (Watch w in s.Watches)
+        {
+            Repo r = Repo.Parse(w.Url);
+            var help = new Border { Background = Ui.Card, Padding = new Thickness(22), Child = Ui.TokenHelp(r, true) };
+            help.Measure(new Size(480, double.PositiveInfinity));
+            Save(help, new Size(480, help.DesiredSize.Height), Path.Combine(folder, "token-" + r.Kind + ".png"));
+        }
         return 0;
     }
 
-    static void Save(Window w, string file)
+    static void Save(Window w, string file) { Save((FrameworkElement)w.Content, new Size(w.Width, w.Height), file); }
+
+    static void Save(FrameworkElement root, Size size, string file)
     {
-        var root = (FrameworkElement)w.Content;
-        var size = new Size(w.Width, w.Height);
         root.Measure(size);
         root.Arrange(new Rect(size));
         root.UpdateLayout();
