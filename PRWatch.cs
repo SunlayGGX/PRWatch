@@ -65,6 +65,9 @@ class Settings
     public bool Placed, Topmost;
     public double Left, Top, Width = 480, Height = 700;
     public List<string> Collapsed = new List<string>();
+    public List<string> Hidden = new List<string>(); // Pr.Key of pull requests hidden from their group
+    public string ReviewEffort = "high", ReviewNotes = ""; // "Ask Claude to review": effort of that session only, and what to focus on
+    public bool ReviewInLauncher = true; // open it in Claude Launcher's window for the repository's clone, when Claude Launcher runs
 }
 
 // Everything needed to pick up where PR Watch stopped: rewritten after every poll and every minute.
@@ -75,6 +78,7 @@ class State
     public Dictionary<string, string> Notes = new Dictionary<string, string>(); // per watched URL: why the last poll failed
     public List<string> NeedAccess = new List<string>(); // watched URLs whose last poll failed for lack of access
     public DateTime LastUpdateCheck;
+    public Dictionary<string, Review> Reviews = new Dictionary<string, Review>(); // per Pr.Key: the Claude session reviewing it
 }
 
 static class App
@@ -296,6 +300,8 @@ abstract class Repo
     public abstract string StateOf(int number); // open, merged or declined
     // Merges, points PRs based on its branch at its target, deletes its branch. Returns what failed after the merge, or null.
     public abstract string Merge(Pr p, List<Pr> dependents);
+    // Adds the signed-in account to the PR's reviewers, keeping the others.
+    public abstract void AddReviewer(Pr p);
 
     public static Repo Parse(string text)
     {
@@ -449,6 +455,18 @@ class GitHubRepo : Repo
             Step(problems, "delete " + p.Source, () => Api.Send("DELETE", repo + "/git/refs/heads/" + BranchPath(p.Source), null), 404, 422);
         return Problems(problems);
     }
+
+    public override void AddReviewer(Pr p)
+    {
+        string me = Me(), pr = Rest + "/repos/" + Slug;
+        try { Api.Send("POST", pr + "/pulls/" + p.Number + "/requested_reviewers", new Dictionary<string, object> { { "reviewers", new[] { me } } }); }
+        catch (ApiException e)
+        {
+            if (e.Status != 422) throw;
+            // GitHub may refuse to request your own review: being assignee also makes you its reviewer here (see Read).
+            Api.Send("POST", pr + "/issues/" + p.Number + "/assignees", new Dictionary<string, object> { { "assignees", new[] { me } } });
+        }
+    }
 }
 
 class GitLabRepo : Repo
@@ -533,6 +551,15 @@ class GitLabRepo : Repo
         if (p.SameRepo) // 404: the project deletes merged branches itself
             Step(problems, "delete " + p.Source, () => Api.Send("DELETE", Base + "/repository/branches/" + Uri.EscapeDataString(p.Source), null), 404);
         return Problems(problems);
+    }
+
+    public override void AddReviewer(Pr p)
+    {
+        int me = J.I(Api.Get("https://" + Host + "/api/v4/user"), "id");
+        string mr = Base + "/merge_requests/" + p.Number;
+        var ids = J.L(Api.Get(mr), "reviewers").Select(u => J.I(u, "id")).Where(id => id != me).ToList();
+        ids.Add(me);
+        Api.Send("PUT", mr, new Dictionary<string, object> { { "reviewer_ids", ids } });
     }
 }
 
@@ -636,6 +663,15 @@ class BitbucketRepo : Repo
                 { "title", d.Title }, { "destination", new Dictionary<string, object> { { "branch", new Dictionary<string, object> { { "name", p.Target } } } } } }));
         if (p.SameRepo) Step(problems, "delete " + p.Source, () => Api.Send("DELETE", Base + "/refs/branches/" + BranchPath(p.Source), null), 404);
         return Problems(problems);
+    }
+
+    public override void AddReviewer(Pr p)
+    {
+        string me = Me(), pr = Base + "/pullrequests/" + p.Number;
+        object b = Api.Get(pr);
+        var reviewers = J.L(b, "reviewers").Select(r => J.S(r, "uuid")).Where(u => u != me).Concat(new[] { me })
+            .Select(u => (object)new Dictionary<string, object> { { "uuid", u } }).ToList();
+        Api.Send("PUT", pr, new Dictionary<string, object> { { "title", J.S(b, "title") }, { "reviewers", reviewers } }); // Bitbucket wants the title
     }
 }
 
@@ -835,7 +871,7 @@ static class Claude
 {
     const string Tools = "mcp__claude_ai_gitlab mcp__claude_ai_GitLab mcp__gitlab mcp__github mcp__claude_ai_GitHub mcp__claude_ai_Atlassian_MCP "
         + "mcp__claude_ai_Atlassian mcp__atlassian mcp__bitbucket mcp__claude-in-chrome \"Bash(gh:*)\" \"Bash(glab:*)\"";
-    const string How = "Get it with, in this order of preference: an MCP tool for this site if one is available (GitLab, GitHub or "
+    public const string How = "Get it with, in this order of preference: an MCP tool for this site if one is available (GitLab, GitHub or "
         + "Atlassian/Bitbucket connector); else the gh or glab command line; else Claude in Chrome on the site's web pages.";
 
     static string Ask(string prompt, int minutes)
@@ -846,12 +882,6 @@ static class Claude
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
         };
-        // Started from inside a Claude session, PR Watch inherits its private variables, which would change this Claude's behavior.
-        foreach (string name in psi.EnvironmentVariables.Keys.Cast<string>().ToList())
-            if (name.StartsWith("CLAUDE", StringComparison.OrdinalIgnoreCase)
-                && Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User) == null
-                && Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Machine) == null)
-                psi.EnvironmentVariables.Remove(name);
         Directory.CreateDirectory(App.Home);
         using (Process p = Process.Start(psi))
         {
@@ -870,6 +900,17 @@ static class Claude
             }
             return output.Result;
         }
+    }
+
+    // Started from inside a Claude session, PR Watch inherits its private variables, which would change every Claude it starts:
+    // dropped at start, so no child process gets them.
+    public static void Clean()
+    {
+        foreach (string name in Environment.GetEnvironmentVariables().Keys.Cast<string>().ToList())
+            if (name.StartsWith("CLAUDE", StringComparison.OrdinalIgnoreCase)
+                && Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User) == null
+                && Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Machine) == null)
+                Environment.SetEnvironmentVariable(name, null);
     }
 
     static object Json(string reply)
@@ -935,6 +976,15 @@ static class Claude
             + "\nChange nothing else. Answer with this JSON only, nothing else: {\"ok\":true,\"message\":\"what you did, or what failed\"}";
         object o = Json(Ask(prompt, 10));
         if (!J.B(o, "ok")) throw new InvalidOperationException(J.S(o, "message") ?? "Claude could not merge it.");
+    }
+
+    public static void Assign(Repo r, Pr p)
+    {
+        string prompt = "Add the signed-in account as a reviewer of pull/merge request " + p.Ref() + " of " + r.Url + " (" + r.Site + "): " + p.Url
+            + ". Keep its other reviewers. If the site does not let you request your own review, assign it to yourself instead.\n" + How
+            + "\nChange nothing else. Answer with this JSON only, nothing else: {\"ok\":true,\"message\":\"what you did, or what failed\"}";
+        object o = Json(Ask(prompt, 10));
+        if (!J.B(o, "ok")) throw new InvalidOperationException(J.S(o, "message") ?? "Claude could not add you as a reviewer.");
     }
 }
 
@@ -1011,18 +1061,257 @@ static class Merger
     // Merges through the API; when its token may not, Claude does it. Returns what to tell the user.
     public static string Run(Dictionary<string, HostAuth> hosts, Watch w, Pr p, List<Pr> dependents)
     {
+        return Act(hosts, w, p, r => r.Merge(p, dependents) ?? "Merged " + p.Repo + " " + p.Ref() + " into " + p.Target + ".",
+            r => { Claude.Merge(r, p, dependents); return "Claude merged " + p.Repo + " " + p.Ref() + " into " + p.Target + "."; });
+    }
+
+    public static string Assign(Dictionary<string, HostAuth> hosts, Watch w, Pr p)
+    {
+        return Act(hosts, w, p, r => { r.AddReviewer(p); return "You now review " + p.Repo + " " + p.Ref() + "."; },
+            r => { Claude.Assign(r, p); return "Claude made you a reviewer of " + p.Repo + " " + p.Ref() + "."; });
+    }
+
+    static string Act(Dictionary<string, HostAuth> hosts, Watch w, Pr p, Func<Repo, string> api, Func<Repo, string> claude)
+    {
         Repo r = Repo.Parse(p.Watch);
         if (w == null || w.Mode != "claude")
         {
             foreach (var login in Auth.Logins(hosts, r))
             {
                 r.Api = new Api(login.Value);
-                try { return r.Merge(p, dependents) ?? "Merged " + p.Repo + " " + p.Ref() + " into " + p.Target + "."; }
-                catch (ApiException e) { if (!e.NeedsAccess) throw; } // the merge itself was refused, nothing changed: next login, then Claude
+                try { return api(r); }
+                catch (ApiException e) { if (!e.NeedsAccess) throw; } // refused, nothing changed: next login, then Claude
             }
         }
-        Claude.Merge(r, p, dependents);
-        return "Claude merged " + p.Repo + " " + p.Ref() + " into " + p.Target + ".";
+        return claude(r);
+    }
+}
+
+// "Ask Claude to review": an interactive Claude Code session the user watches. In the repository's clone when Claude Launcher has
+// one as a project (opened in that project's Windows Terminal window when Claude Launcher runs), else in a console window of its own.
+class Review
+{
+    public string Session, Where; // Session: the Claude Code session id PR Watch gave it
+    public DateTime Started;
+    public bool Worked; // seen busy: idle after that means its review is done
+    [ScriptIgnore] public int Pid, Misses;
+    [ScriptIgnore] public string Status; // busy, waiting or idle, as Claude Code reports it; null when not found
+}
+
+static class Reviewer
+{
+    public static readonly string[] Efforts = { "low", "medium", "high", "xhigh", "max" };
+    static readonly string LauncherScripts = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ClaudeLauncher", "scripts");
+    static readonly string Sessions = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", "sessions");
+    static readonly string[] ReadOnly = { "Bash(git fetch:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git merge-base:*)",
+        "Bash(git rev-parse:*)", "Bash(gh pr view:*)", "Bash(gh pr diff:*)", "Bash(gh pr checks:*)", "Bash(glab mr view:*)", "Bash(glab mr diff:*)" };
+
+    public static Review Start(Pr p, string effort, string notes, bool inLauncher)
+    {
+        Repo r = Repo.Parse(p.Watch);
+        string project, folder = Clone(r, out project);
+        string id = Guid.NewGuid().ToString(), dir = Path.Combine(App.Home, "reviews");
+        Directory.CreateDirectory(dir);
+        foreach (string old in Directory.GetFiles(dir).Where(f => File.GetLastWriteTimeUtc(f) < DateTime.UtcNow.AddDays(-7)))
+            try { File.Delete(old); }
+            catch (IOException) { }
+        // The instructions go in files: no quoting through wt and cmd. --effort and --settings only apply to this session.
+        string instructions = Path.Combine(dir, id + ".md"), settings = Path.Combine(dir, id + ".json");
+        File.WriteAllText(instructions, Prompt(r, p, notes), new UTF8Encoding(false));
+        File.WriteAllText(settings, J.Write(new Dictionary<string, object> { { "permissions", new Dictionary<string, object> { { "allow", ReadOnly } } } }));
+        string name = Regex.Replace("Review " + p.Repo + " " + p.Ref(), "[^\\w .#!-]", "");
+        string claude = "claude --effort " + (Efforts.Contains(effort) ? effort : "high") + " --session-id " + id + " -n \"" + name + "\" --settings \""
+            + settings + "\" --append-system-prompt-file \"" + instructions + "\" \"Review the pull request described in your instructions.\"";
+        var review = new Review { Session = id, Started = DateTime.UtcNow };
+        bool launcher = inLauncher && folder != null && Process.GetProcessesByName("ClaudeLauncher").Length > 0;
+        if (launcher)
+            try
+            {
+                // As Claude Launcher opens its projects: a tab in the folder's own window, so its Sessions tab lists this one too.
+                var wt = new ProcessStartInfo("wt.exe", "-w " + WindowFor(folder) + " new-tab --title \"" + project + "\" -d \""
+                    + (folder.EndsWith("\\") ? folder + "." : folder) + "\" cmd /k " + claude) { UseShellExecute = false };
+                wt.EnvironmentVariables["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"; // Claude Launcher names its tabs
+                using (Process.Start(wt)) { }
+                review.Where = "in Claude Launcher's " + project + " window";
+                return review;
+            }
+            catch (Win32Exception) { } // no Windows Terminal: a console window
+        // Through the shell: a new console of its own (in the default terminal, Windows Terminal or the classic console window).
+        using (Process.Start(new ProcessStartInfo("cmd.exe", "/k " + claude) { UseShellExecute = true, WorkingDirectory = folder ?? App.Home })) { }
+        review.Where = folder != null ? "in " + folder : "in a new window";
+        return review;
+    }
+
+    static string Prompt(Repo r, Pr p, string notes)
+    {
+        return "The user asked you, from PR Watch, to review a pull request.\n\n"
+            + r.Site + " " + p.Ref() + " \"" + p.Title + "\" by " + (p.AuthorName ?? p.Author) + ": " + p.Url + "\n"
+            + "Repository " + r.Url + ", branch " + p.Source + " into " + p.Target + ".\n\n"
+            + "If the current folder is a clone of this repository, fetch the pull request (git fetch; GitHub keeps it at pull/" + p.Number + "/head, GitLab "
+            + "at merge-requests/" + p.Number + "/head) and read its diff against " + p.Target + " and the code around it with git, without checking out, "
+            + "committing or changing anything in the folder. Read its description and discussion too, and its diff when the folder is not a clone. " + Claude.How + "\n\n"
+            + "Review it carefully: bugs, edge cases, security, performance, missing tests, clarity. List the findings, the most serious first, each with "
+            + "its file and line and a suggested fix, then say what is good. Do not post comments, approve, request changes, push or change anything on "
+            + r.Site + " or in the folder unless the user asks you to in this session."
+            + (string.IsNullOrWhiteSpace(notes) ? "" : "\n\nWhat the user wants reviews to focus on:\n" + notes.Trim());
+    }
+
+    // A Claude Launcher project (one script per project, its folder in wt's -d "…") whose folder has the repository as a git remote.
+    static string Clone(Repo r, out string project)
+    {
+        project = null;
+        string want = (r.Host + "/" + r.Slug).ToLowerInvariant();
+        if (!Directory.Exists(LauncherScripts)) return null;
+        foreach (string script in Directory.GetFiles(LauncherScripts).OrderBy(f => f))
+        {
+            if (!new[] { ".cmd", ".bat", ".ps1" }.Contains(Path.GetExtension(script).ToLowerInvariant())) continue;
+            Match m = Regex.Match(File.ReadAllText(script), "-d \"([^\"]+)\"");
+            if (!m.Success) continue;
+            string folder = m.Groups[1].Value.Replace("%%", "%").TrimEnd('.');
+            if (!Directory.Exists(folder)) continue;
+            if (Cli.Run("git", "-C \"" + folder.TrimEnd('\\') + "\" remote -v", 10).Split('\n').Any(line => Remote(line) == want))
+            {
+                project = Path.GetFileNameWithoutExtension(script);
+                return folder;
+            }
+        }
+        return null;
+    }
+
+    // A "git remote -v" line as host/path: "origin  git@gitlab.com:group/project.git (fetch)" is gitlab.com/group/project.
+    public static string Remote(string line)
+    {
+        string[] parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2) return null;
+        string u = parts[1].Trim().ToLowerInvariant().TrimEnd('/');
+        if (u.EndsWith(".git")) u = u.Substring(0, u.Length - 4);
+        u = Regex.Replace(u, "^[a-z+]+://", ""); // https://, ssh://
+        u = Regex.Replace(u, "^[^@/]*@", ""); // user@ or user:token@
+        u = Regex.Replace(u, "^([^/:]+):(\\d+/)?", "$1/"); // host:path (scp style) or host:port/path
+        return u.StartsWith("www.") ? u.Substring(4) : u;
+    }
+
+    // Claude Launcher's window name for a folder (its WindowFor): the same name puts the tab in that project's window.
+    public static string WindowFor(string folder)
+    {
+        using (var sha = SHA1.Create())
+            return "claude-" + BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(folder.TrimEnd('\\').ToLowerInvariant()))).Replace("-", "").Substring(0, 10);
+    }
+
+    // Claude Code lists its running sessions in ~/.claude/sessions/<pid>.json, with their status: busy, waiting or idle.
+    public static void Update(Review v)
+    {
+        v.Pid = 0;
+        v.Status = null;
+        try
+        {
+            foreach (string file in Directory.GetFiles(Sessions, "*.json"))
+            {
+                object o;
+                try { o = J.Parse(File.ReadAllText(file)); }
+                catch (Exception) { continue; } // being written
+                if (J.S(o, "sessionId") != v.Session) continue;
+                try { using (Process p = Process.GetProcessById(J.I(o, "pid"))) if (p.HasExited) continue; }
+                catch (ArgumentException) { continue; } // ended without removing its file
+                v.Pid = J.I(o, "pid");
+                v.Status = J.S(o, "status") ?? "busy";
+                if (v.Status != "idle") v.Worked = true;
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        v.Misses = v.Status == null ? v.Misses + 1 : 0;
+    }
+
+    // Over: its session was seen and is gone (a few checks in a row, files are rewritten), or never showed up within 3 minutes.
+    public static bool Over(Review v) { return v.Status == null && (v.Worked ? v.Misses >= 3 : DateTime.UtcNow - v.Started > TimeSpan.FromMinutes(3)); }
+
+    [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
+    [DllImport("kernel32.dll")] static extern bool FreeConsole();
+    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+    [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetConsoleTitle(StringBuilder title, int size);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool SetConsoleTitle(string title);
+    [DllImport("user32.dll")] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int command);
+    delegate bool WindowProc(IntPtr window, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumWindows(WindowProc proc, IntPtr data);
+    static readonly object attach = new object(); // a process has one console at a time
+
+    // Brings the session's window forward: its console window, or its Windows Terminal tab, found as Claude Launcher does it (by
+    // giving the console a marker title for a moment). False when it cannot be reached.
+    public static bool Show(Review v)
+    {
+        if (v.Pid == 0) return false;
+        string marker = "pr-watch-" + v.Pid, title;
+        IntPtr console;
+        lock (attach)
+        {
+            FreeConsole();
+            if (!AttachConsole(v.Pid)) return false;
+            try
+            {
+                SetConsoleCtrlHandler(IntPtr.Zero, true); // a Ctrl+C typed there while attached must not end PR Watch
+                console = GetConsoleWindow();
+                var name = new StringBuilder(64);
+                GetClassName(console, name, name.Capacity);
+                if (name.ToString() == "ConsoleWindowClass") return Front(console); // conhost: the window itself
+                var old = new StringBuilder(1024);
+                GetConsoleTitle(old, old.Capacity);
+                title = old.ToString();
+                SetConsoleTitle(marker);
+            }
+            finally { FreeConsole(); }
+        }
+        try
+        {
+            var isTab = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
+            for (int i = 0; i < 20; i++) // the title reaches the tab asynchronously
+            {
+                Thread.Sleep(50);
+                var terminals = new List<IntPtr>();
+                EnumWindows((h, d) =>
+                {
+                    var name = new StringBuilder(64);
+                    GetClassName(h, name, name.Capacity);
+                    if (name.ToString() == "CASCADIA_HOSTING_WINDOW_CLASS") terminals.Add(h);
+                    return true;
+                }, IntPtr.Zero);
+                foreach (IntPtr h in terminals)
+                    try
+                    {
+                        foreach (AutomationElement tab in AutomationElement.FromHandle(h).FindAll(TreeScope.Descendants, isTab))
+                            if (tab.Current.Name.Contains(marker))
+                            {
+                                Front(h);
+                                ((SelectionItemPattern)tab.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
+                                return true;
+                            }
+                    }
+                    catch (ElementNotAvailableException) { } // closed meanwhile
+            }
+            return false;
+        }
+        finally
+        {
+            lock (attach)
+            {
+                FreeConsole();
+                if (AttachConsole(v.Pid))
+                {
+                    SetConsoleTitle(title);
+                    FreeConsole();
+                }
+            }
+        }
+    }
+
+    static bool Front(IntPtr window)
+    {
+        if (IsIconic(window)) ShowWindow(window, 9); // SW_RESTORE
+        return SetForegroundWindow(window);
     }
 }
 
@@ -1376,6 +1665,10 @@ static class SelfTest
         check(Look.Icon(icon) == "changes", "changes win");
         check(Look.Age(TimeSpan.FromMinutes(5)) == "5m" && Look.Age(TimeSpan.FromMinutes(130)) == "2h 10m" && Look.Age(TimeSpan.FromHours(50)) == "2d 2h", "ages");
         check(Browser.Matches("Fix it by alice · Pull Request #7 · owner/repo", asAlice) && !Browser.Matches("Fix it · Pull Request #70", asAlice), "tab match");
+        check(new[] { "origin\tgit@gitlab.com:Group/Sub/Project.git (fetch)", "o https://user:tok@gitlab.com/group/sub/project (push)",
+            "o ssh://git@gitlab.com:2222/group/sub/project.git (fetch)", "o https://www.gitlab.com/group/sub/project/ (fetch)" }
+            .All(l => Reviewer.Remote(l) == "gitlab.com/group/sub/project") && Reviewer.Remote("origin") == null, "git remote match");
+        check(Reviewer.WindowFor(@"D:\Work\Repo\") == "claude-CFE7E0931E", "Claude Launcher window name");
 
         check(Updater.Newer("1.2.0", "1.1.9+20261202T000000Z") && Updater.Newer("1.1.0+20261203T000000Z", "1.1.0+20261202T000000Z")
             && !Updater.Newer("1.1.0", "1.1.0+20261202T000000Z") && !Updater.Newer(null, "1.0.0"), "update order");

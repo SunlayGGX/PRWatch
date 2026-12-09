@@ -27,6 +27,7 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        Claude.Clean();
         if (args.Contains("/selftest")) return SelfTest.Run();
         if (args.Length == 2 && args[0] == "/poll") return PollCommand(args[1]);
         if (args.Length == 2 && args[0] == "/demo") return Demo.Render(args[1]);
@@ -410,8 +411,10 @@ class MainWindow : Window
     readonly List<Watch> queued = new List<Watch>();
     readonly List<Action> queuedDone = new List<Action>();
     bool showSettings, busy, quitting, updating, menuOpen, asking;
+    readonly HashSet<string> showHidden = new HashSet<string>(); // groups whose Hidden subgroup is open
+    readonly DispatcherTimer reviewTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) }; // runs while Claude reviews something
     Pr balloonPr;
-    TextBox addBox;
+    TextBox addBox, notesBox;
 
     // demo: given data, nothing read, polled, saved or shown (see Demo).
     public MainWindow(bool hidden, Settings demoSettings = null, State demoState = null)
@@ -516,6 +519,8 @@ class MainWindow : Window
 
         timer.Tick += delegate { Tick(); };
         timer.Start();
+        reviewTimer.Tick += delegate { CheckReviews(); };
+        if (state.Reviews.Count > 0) reviewTimer.Start();
         Render();
         if (!hidden) Show();
         // Catch up at start: the last state is on screen already, the API (free) is read now, Claude when due.
@@ -808,7 +813,9 @@ class MainWindow : Window
 
     void AddGroup(string key, string name, IEnumerable<Pr> items)
     {
-        List<Pr> prs = items.ToList();
+        List<Pr> all = items.ToList();
+        List<Pr> hidden = all.Where(p => settings.Hidden.Contains(p.Key)).ToList();
+        List<Pr> prs = all.Except(hidden).ToList();
         bool collapsed = settings.Collapsed.Contains(key);
         var head = new Grid { Margin = new Thickness(2, list.Children.Count == 0 ? 8 : 16, 2, 8), Background = Brushes.Transparent, Cursor = Cursors.Hand };
         head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -827,7 +834,7 @@ class MainWindow : Window
         count.Margin = new Thickness(8, 0, 0, 0);
         Grid.SetColumn(count, 2);
         head.Children.Add(count);
-        if (key == "closed" && prs.Count > 0)
+        if (key == "closed" && all.Count > 0)
         {
             var clear = new Button { Style = (Style)FindResource("Link"), Content = "Clear all", ToolTip = "Closed pull requests also go by themselves after a day" };
             clear.Click += delegate { state.Closed.Clear(); App.SaveState(state); Render(); };
@@ -842,7 +849,7 @@ class MainWindow : Window
         };
         list.Children.Add(head);
         if (collapsed) return;
-        if (prs.Count == 0)
+        if (all.Count == 0)
         {
             var none = Ui.T(key == "closed" ? "Merged and declined pull requests show here for a day." : "Nothing here.", 12, Ui.Dim);
             none.Margin = new Thickness(20, 0, 0, 2);
@@ -850,17 +857,45 @@ class MainWindow : Window
             return;
         }
         foreach (Pr p in prs) list.Children.Add(Row(p));
+        if (hidden.Count == 0) return;
+        bool show = showHidden.Contains(key); // closed at every start
+        var sub = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4, 2, 0, 6), Background = Brushes.Transparent,
+            Cursor = Cursors.Hand, ToolTip = "Pull requests you hid. Right-click one to unhide it." };
+        var arrow = Ui.Glyph(show ? "" : "", 8, Ui.Dim);
+        arrow.Margin = new Thickness(0, 0, 8, 0);
+        sub.Children.Add(arrow);
+        sub.Children.Add(Ui.T("Hidden", 11.5, Ui.Dim));
+        var hiddenCount = Ui.Pill(hidden.Count.ToString(), Ui.Dim, Ui.PillBack);
+        hiddenCount.CornerRadius = new CornerRadius(9);
+        hiddenCount.Margin = new Thickness(8, 0, 0, 0);
+        sub.Children.Add(hiddenCount);
+        sub.MouseLeftButtonUp += delegate
+        {
+            if (show) showHidden.Remove(key); else showHidden.Add(key);
+            Render();
+        };
+        list.Children.Add(sub);
+        if (show) foreach (Pr p in hidden) list.Children.Add(Row(p));
+    }
+
+    void SetHidden(Pr p, bool hide)
+    {
+        settings.Hidden.Remove(p.Key);
+        if (hide) settings.Hidden.Add(p.Key);
+        settings.Hidden.RemoveAll(k => !state.Open.Concat(state.Closed).Any(x => x.Key == k)); // forget pull requests that are gone
+        App.SaveSettings(settings);
+        Render();
     }
 
     UIElement Row(Pr p)
     {
-        bool closed = p.State != "open";
+        bool closed = p.State != "open", hidden = settings.Hidden.Contains(p.Key);
         string icon = Look.Icon(p);
         DateTime now = DateTime.UtcNow;
         var card = new Border
         {
             CornerRadius = new CornerRadius(8), Background = Ui.Card, BorderBrush = Ui.Rule, BorderThickness = new Thickness(1),
-            Padding = new Thickness(12, 9, 8, 9), Margin = new Thickness(0, 0, 0, 6), Cursor = Cursors.Hand, Opacity = closed ? 0.5 : 1
+            Padding = new Thickness(12, 9, 8, 9), Margin = new Thickness(hidden ? 20 : 0, 0, 0, 6), Cursor = Cursors.Hand, Opacity = closed ? 0.5 : 1
         };
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -900,27 +935,32 @@ class MainWindow : Window
         }
         text.Children.Add(meta);
         grid.Children.Add(text);
-        if (closed)
-        {
-            var remove = IconButton("", "Remove", delegate { state.Closed.Remove(p); App.SaveState(state); Render(); });
-            remove.VerticalAlignment = VerticalAlignment.Top;
-            Grid.SetColumn(remove, 2);
-            grid.Children.Add(remove);
-        }
+        var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top };
+        Grid.SetColumn(right, 2);
+        grid.Children.Add(right);
+        Review review;
+        if (!state.Reviews.TryGetValue(p.Key, out review)) review = null;
+        if (review != null) right.Children.Add(AgentIcon(p, review));
+        if (closed) right.Children.Add(IconButton("", "Remove", delegate { state.Closed.Remove(p); App.SaveState(state); Render(); }));
         card.Child = grid;
         card.MouseEnter += delegate { card.Background = Ui.CardHover; };
         card.MouseLeave += delegate { card.Background = Ui.Card; };
         card.MouseLeftButtonUp += delegate { OpenPr(p); };
-        if (icon == "ready")
+        var menu = new ContextMenu();
+        Action<string, Action> item = (header, act) =>
         {
-            var menu = new ContextMenu();
-            var merge = new MenuItem { Header = "Merge to target branch" };
-            merge.Click += delegate { Merge(p); };
-            menu.Items.Add(merge);
-            menu.Opened += delegate { menuOpen = true; };
-            menu.Closed += delegate { menuOpen = false; };
-            card.ContextMenu = menu;
-        }
+            var m = new MenuItem { Header = header };
+            m.Click += delegate { act(); };
+            menu.Items.Add(m);
+        };
+        if (icon == "ready" && !closed) item("Merge to target branch", () => Merge(p));
+        if (!closed && p.Group() == "unassigned") item("Assign to me", () => Assign(p));
+        if (review != null) item("See agent report", () => ShowReview(p, review));
+        else if (!closed) item("Ask Claude to review", () => AskReview(p));
+        item(hidden ? "Unhide" : "Hide PR", () => SetHidden(p, !hidden));
+        menu.Opened += delegate { menuOpen = true; };
+        menu.Closed += delegate { menuOpen = false; };
+        card.ContextMenu = menu;
         return card;
     }
 
@@ -990,6 +1030,90 @@ class MainWindow : Window
             if (t.Result.StartsWith("Merged, but")) Dialog.Ask(this, "Merged", t.Result, "OK");
             if (w != null) Poll(new List<Watch> { w }, null);
         }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    void Assign(Pr p)
+    {
+        footer.Text = "Adding you as a reviewer of " + p.Repo + " " + p.Ref() + "…";
+        Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
+        var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
+        Task.Run(() => Merger.Assign(hosts, w, p)).ContinueWith(t =>
+        {
+            if (t.IsFaulted)
+            {
+                Dialog.Ask(this, "Assign to me", "You were not added as a reviewer of " + p.Repo + " " + p.Ref() + ": " + t.Exception.InnerException.Message, "OK");
+                UpdateFooter();
+                return;
+            }
+            footer.Text = t.Result;
+            if (w != null) Poll(new List<Watch> { w }, null); // it moves to Assigned
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    void AskReview(Pr p)
+    {
+        footer.Text = "Starting Claude on " + p.Repo + " " + p.Ref() + "…";
+        string effort = settings.ReviewEffort, notes = settings.ReviewNotes;
+        bool inLauncher = settings.ReviewInLauncher;
+        Task.Run(() => Reviewer.Start(p, effort, notes, inLauncher)).ContinueWith(t =>
+        {
+            if (t.IsFaulted)
+            {
+                Dialog.Ask(this, "Ask Claude to review", "Claude could not be started: " + t.Exception.InnerException.Message, "OK");
+                UpdateFooter();
+                return;
+            }
+            state.Reviews[p.Key] = t.Result;
+            App.SaveState(state);
+            reviewTimer.Start();
+            footer.Text = "Claude reviews " + p.Repo + " " + p.Ref() + " " + t.Result.Where + ", with " + effort + " effort.";
+            Render();
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    void ShowReview(Pr p, Review v)
+    {
+        Task.Run(() => Reviewer.Show(v)).ContinueWith(t =>
+        {
+            if (t.IsFaulted || !t.Result) footer.Text = "Could not bring Claude's window for " + p.Repo + " " + p.Ref() + " forward.";
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    // Follows the Claude sessions reviewing PRs: their icon changes when one finishes, and goes when its window closes.
+    void CheckReviews()
+    {
+        bool changed = false;
+        foreach (var e in state.Reviews.ToList())
+        {
+            string before = e.Value.Status;
+            bool worked = e.Value.Worked;
+            Reviewer.Update(e.Value);
+            if (Reviewer.Over(e.Value)) { state.Reviews.Remove(e.Key); changed = true; }
+            else if ((e.Value.Status ?? before) != before || e.Value.Worked != worked) changed = true;
+        }
+        if (!changed) return;
+        App.SaveState(state);
+        if (state.Reviews.Count == 0) reviewTimer.Stop();
+        if (!showSettings && !menuOpen) Render();
+    }
+
+    // Spins while Claude works on its review (yellow when it waits for you), a check mark once done. Click: its window.
+    FrameworkElement AgentIcon(Pr p, Review v)
+    {
+        bool done = v.Worked && v.Status == "idle";
+        var b = IconButton("", done ? "Claude finished its review: click to see it"
+            : v.Status == "waiting" ? "Claude waits for you (a permission or a question): click to see it" : "Claude is reviewing it: click to see it",
+            () => ShowReview(p, v));
+        var glyph = Ui.Glyph(done ? "" : "", 13, done ? Ui.Green : v.Status == "waiting" ? Ui.Yellow : Ui.Accent);
+        if (!done)
+        {
+            var spin = new RotateTransform();
+            glyph.RenderTransformOrigin = new Point(0.5, 0.5);
+            glyph.RenderTransform = spin;
+            spin.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(0, 360, TimeSpan.FromSeconds(1.6)) { RepeatBehavior = RepeatBehavior.Forever });
+        }
+        b.Content = glyph;
+        return b;
     }
 
     void CheckForUpdate(bool manual)
@@ -1071,6 +1195,47 @@ class MainWindow : Window
         list.Children.Add(Minutes("Through the API, every", settings.ApiMinutes, v => settings.ApiMinutes = v));
         list.Children.Add(Minutes("Through Claude, every", settings.ClaudeMinutes, v => settings.ClaudeMinutes = v));
         list.Children.Add(Ui.Para("Claude checks cost tokens, so they only run while you use this PC.", Ui.Dim, 11.5));
+
+        list.Children.Add(Ui.Caption("CLAUDE REVIEWS"));
+        list.Children.Add(Ui.Para("Right-click a pull request > Ask Claude to review opens a Claude Code session that reviews it and reports there; "
+            + "it posts nothing unless you ask it to.", Ui.Dim, 11.5));
+        var effort = new WrapPanel { Margin = new Thickness(2, 6, 2, 4) };
+        var effortLabel = Ui.T("Effort", 13, Ui.Text);
+        effortLabel.Margin = new Thickness(0, 0, 10, 0);
+        effortLabel.VerticalAlignment = VerticalAlignment.Center;
+        effort.Children.Add(effortLabel);
+        foreach (string level in Reviewer.Efforts)
+        {
+            string chosen = level;
+            var b = new Button { Content = level, Margin = new Thickness(0, 0, 4, 0), Padding = new Thickness(10, 3, 10, 3) };
+            if (level == settings.ReviewEffort) b.Style = (Style)FindResource("Primary");
+            b.Click += delegate { settings.ReviewEffort = chosen; App.SaveSettings(settings); Render(); };
+            effort.Children.Add(b);
+        }
+        list.Children.Add(effort);
+        list.Children.Add(Ui.Para("For review sessions only: your other Claude sessions keep their own effort.", Ui.Dim, 11.5));
+        var notesLabel = Ui.T("What Claude should focus on (added to every review request)", 13, Ui.Text);
+        notesLabel.Margin = new Thickness(2, 10, 2, 6);
+        list.Children.Add(notesLabel);
+        // A poll ending re-renders this page: what is being typed survives it.
+        bool notesTyping = notesBox != null && notesBox.IsKeyboardFocused;
+        int caret = notesBox == null ? 0 : notesBox.CaretIndex;
+        notesBox = new TextBox { Text = settings.ReviewNotes ?? "", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 60, MaxHeight = 160,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalContentAlignment = VerticalAlignment.Top };
+        notesBox.TextChanged += delegate { settings.ReviewNotes = notesBox.Text; App.SaveSettings(settings); };
+        if (notesTyping)
+        {
+            notesBox.CaretIndex = Math.Min(caret, notesBox.Text.Length);
+            Dispatcher.BeginInvoke(new Action(() => notesBox.Focus()), DispatcherPriority.Input);
+        }
+        list.Children.Add(notesBox);
+        var notesHint = Ui.Para("For example: thread safety and error handling first; we target C++17; flag any change to the public API.", Ui.Dim, 11.5);
+        notesHint.Margin = new Thickness(2, 4, 0, 6);
+        list.Children.Add(notesHint);
+        list.Children.Add(Toggle("Open it in Claude Launcher when Claude Launcher runs and one of its projects is a clone of the repository",
+            settings.ReviewInLauncher, v => settings.ReviewInLauncher = v));
+        list.Children.Add(Ui.Para("The session then opens as a tab of that project's window, and Claude reads the change in that clone. Otherwise "
+            + "it opens in a window of its own, still in that clone when one is known.", Ui.Dim, 11.5));
 
         list.Children.Add(Ui.Caption("GENERAL"));
         list.Children.Add(Toggle("Always on top", settings.Topmost, v => { settings.Topmost = v; Topmost = v; }));
@@ -1307,6 +1472,10 @@ static class Demo
         j.State = "declined"; j.ClosedAt = now.AddHours(-5);
         st.Open.AddRange(new[] { a, b, c, d, e, f, g, h });
         st.Closed.AddRange(new[] { i, j });
+        s.Hidden.Add(h.Key);
+        st.Reviews[e.Key] = new Review { Worked = true, Status = "busy" };
+        st.Reviews[f.Key] = new Review { Worked = true, Status = "idle" };
+        s.ReviewNotes = "Thread safety and error handling first. We target C++17.";
         Directory.CreateDirectory(folder);
         var main = new MainWindow(true, s, st);
         Save(main, Path.Combine(folder, "panel.png"));
