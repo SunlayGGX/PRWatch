@@ -1115,13 +1115,15 @@ static class Reviewer
         foreach (string old in Directory.GetFiles(dir).Where(f => File.GetLastWriteTimeUtc(f) < DateTime.UtcNow.AddDays(-7)))
             try { File.Delete(old); }
             catch (IOException) { }
-        // The instructions go in files: no quoting through wt and cmd. --effort and --settings only apply to this session.
-        string instructions = Path.Combine(dir, id + ".md"), settings = Path.Combine(dir, id + ".json");
-        File.WriteAllText(instructions, Prompt(r, p, notes), new UTF8Encoding(false));
+        // --effort and --settings only apply to this session.
+        string settings = Path.Combine(dir, id + ".json");
         File.WriteAllText(settings, J.Write(new Dictionary<string, object> { { "permissions", new Dictionary<string, object> { { "allow", ReadOnly } } } }));
+        // claude.exe itself: through cmd (npm's claude.cmd) the prompt could not hold line breaks.
+        string exe = Cli.Find("claude") ?? Cli.Find(@"node_modules\@anthropic-ai\claude-code\bin\claude");
+        if (exe == null) throw new InvalidOperationException("Claude Code is not installed: claude.exe is not on the PATH.");
         string name = Regex.Replace("Review " + p.Repo + " " + p.Ref(), "[^\\w .#!-]", "");
-        string claude = "claude --effort " + (Efforts.Contains(effort) ? effort : "high") + " --session-id " + id + " -n \"" + name + "\" --settings \""
-            + settings + "\" --append-system-prompt-file \"" + instructions + "\" \"Review the pull request described in your instructions.\"";
+        var args = new List<string> { "--effort", Efforts.Contains(effort) ? effort : "high", "--session-id", id, "-n", name, "--settings", settings,
+            Prompt(r, p, notes, folder != null) };
         var review = new Review { Session = id, Started = DateTime.UtcNow };
         bool launcher = inLauncher && folder != null && Process.GetProcessesByName("ClaudeLauncher").Length > 0;
         if (launcher)
@@ -1129,7 +1131,7 @@ static class Reviewer
             {
                 // As Claude Launcher opens its projects: a tab in the folder's own window, so its Sessions tab lists this one too.
                 var wt = new ProcessStartInfo("wt.exe", "-w " + WindowFor(folder) + " new-tab --title \"" + project + "\" -d \""
-                    + (folder.EndsWith("\\") ? folder + "." : folder) + "\" cmd /k " + claude) { UseShellExecute = false };
+                    + (folder.EndsWith("\\") ? folder + "." : folder) + "\" " + WtArg(exe) + " " + string.Join(" ", args.Select(WtArg))) { UseShellExecute = false };
                 wt.EnvironmentVariables["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"; // Claude Launcher names its tabs
                 using (Process.Start(wt)) { }
                 review.Where = "in Claude Launcher's " + project + " window";
@@ -1137,23 +1139,49 @@ static class Reviewer
             }
             catch (Win32Exception) { } // no Windows Terminal: a console window
         // Through the shell: a new console of its own (in the default terminal, Windows Terminal or the classic console window).
-        using (Process.Start(new ProcessStartInfo("cmd.exe", "/k " + claude) { UseShellExecute = true, WorkingDirectory = folder ?? App.Home })) { }
+        using (Process.Start(new ProcessStartInfo(exe, string.Join(" ", args.Select(Quote))) { UseShellExecute = true, WorkingDirectory = folder ?? App.Home })) { }
         review.Where = folder != null ? "in " + folder : "in a new window";
         return review;
     }
 
-    static string Prompt(Repo r, Pr p, string notes)
+    // The session's first message, as the user would type it: the pull request, how to review it, and the focus set in Settings.
+    public static string Prompt(Repo r, Pr p, string notes, bool clone)
     {
-        return "The user asked you, from PR Watch, to review a pull request.\n\n"
-            + r.Site + " " + p.Ref() + " \"" + p.Title + "\" by " + (p.AuthorName ?? p.Author) + ": " + p.Url + "\n"
-            + "Repository " + r.Url + ", branch " + p.Source + " into " + p.Target + ".\n\n"
-            + "If the current folder is a clone of this repository, fetch the pull request (git fetch; GitHub keeps it at pull/" + p.Number + "/head, GitLab "
-            + "at merge-requests/" + p.Number + "/head) and read its diff against " + p.Target + " and the code around it with git, without checking out, "
-            + "committing or changing anything in the folder. Read its description and discussion too, and its diff when the folder is not a clone. " + Claude.How + "\n\n"
-            + "Review it carefully: bugs, edge cases, security, performance, missing tests, clarity. List the findings, the most serious first, each with "
-            + "its file and line and a suggested fix, then say what is good. Do not post comments, approve, request changes, push or change anything on "
-            + r.Site + " or in the folder unless the user asks you to in this session."
-            + (string.IsNullOrWhiteSpace(notes) ? "" : "\n\nWhat the user wants reviews to focus on:\n" + notes.Trim());
+        string fetch = r.Kind == "github" ? "pull/" + p.Number + "/head" : r.Kind == "gitlab" ? "merge-requests/" + p.Number + "/head" : p.Source;
+        return "Review this pull request: " + p.Url + "\n"
+            + r.Site + " " + p.Repo + " " + p.Ref() + " \"" + p.Title + "\" by " + (p.AuthorName ?? p.Author) + ", " + p.Source + " into " + p.Target + ".\n\n"
+            + "Be thorough in your investigation: read its description, its discussion and its whole diff, and the code around each change, before you judge it.\n"
+            + (clone ? "This folder is a clone of the repository. Fetch " + fetch + " from its remote for " + r.Host + "/" + r.Slug + " and read the changes "
+                + "against " + p.Target + " with git diff, git log and git show. Do not check out, commit or change anything in this folder.\n"
+                + "Read the description and discussion on " + r.Site + ". "
+                : "Read it on " + r.Site + ". ") + Claude.How + "\n\n"
+            + "Look for bugs and unhandled edge cases, security problems, performance, error handling, missing or weak tests, and unclear code.\n"
+            + "Report your findings, the most serious first, each with its file and line, why it matters and a suggested fix. Then say what is done well, "
+            + "and give a verdict: ready to merge, or what must change first.\n"
+            + "Do not post comments, approve, request changes or push anything unless I ask you to."
+            + (string.IsNullOrWhiteSpace(notes) ? "" : "\n\nWhat I want you to focus on:\n" + notes.Trim());
+    }
+
+    // One argument as Windows programs split their command line: backslashes before a quote are doubled.
+    public static string Quote(string s)
+    {
+        var o = new StringBuilder("\"");
+        int slashes = 0;
+        foreach (char c in s)
+        {
+            if (c == '\\') { slashes++; continue; }
+            o.Append('\\', c == '"' ? slashes * 2 + 1 : slashes).Append(c);
+            slashes = 0;
+        }
+        return o.Append('\\', slashes * 2).Append('"').ToString();
+    }
+
+    // For a tab's command line on wt's: wt splits its own, puts back bare quotes around arguments with spaces without escaping
+    // anything, and ends a command at ; (\; is a plain one). So each argument is escaped once more.
+    public static string WtArg(string s)
+    {
+        string q = Quote(s);
+        return Quote(q.Substring(1, q.Length - 2)).Replace(";", "\\;");
     }
 
     // A Claude Launcher project (one script per project, its folder in wt's -d "…") whose folder has the repository as a git remote.
@@ -1669,6 +1697,12 @@ static class SelfTest
             "o ssh://git@gitlab.com:2222/group/sub/project.git (fetch)", "o https://www.gitlab.com/group/sub/project/ (fetch)" }
             .All(l => Reviewer.Remote(l) == "gitlab.com/group/sub/project") && Reviewer.Remote("origin") == null, "git remote match");
         check(Reviewer.WindowFor(@"D:\Work\Repo\") == "claude-CFE7E0931E", "Claude Launcher window name");
+        check(Reviewer.Quote("a b") == "\"a b\"" && Reviewer.Quote(@"x""y") == @"""x\""y""" && Reviewer.Quote(@"C:\d\") == @"""C:\d\\"""
+            && Reviewer.Quote(@"a\""b") == @"""a\\\""b""" && Reviewer.WtArg(@"say ""hi""; ok") == @"""say \\\""hi\\\""\; ok""", "command line quoting");
+        string prompt = Reviewer.Prompt(Repo.Parse("https://github.com/acme/web"), new Pr { Kind = "github", Repo = "web", Number = 7,
+            Url = "https://github.com/acme/web/pull/7", Title = "T", Author = "a", Source = "s", Target = "main" }, " Focus on X \n", true);
+        check(prompt.StartsWith("Review this pull request: https://github.com/acme/web/pull/7\n") && prompt.Contains("Fetch pull/7/head")
+            && prompt.EndsWith("focus on:\nFocus on X"), "review prompt");
 
         check(Updater.Newer("1.2.0", "1.1.9+20261202T000000Z") && Updater.Newer("1.1.0+20261203T000000Z", "1.1.0+20261202T000000Z")
             && !Updater.Newer("1.1.0", "1.1.0+20261202T000000Z") && !Updater.Newer(null, "1.0.0"), "update order");
