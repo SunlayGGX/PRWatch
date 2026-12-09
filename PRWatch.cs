@@ -502,6 +502,7 @@ class GitLabRepo : Repo
         var approvers = J.L(approvals, "approved_by").Select(a => J.S(a, "user.username")).ToList();
         p.Approved = approvers.Count > 0 && J.I(approvals, "approvals_left") == 0;
         p.MyApproved = approvers.Contains(me);
+        reviewers.AddRange(approvers); // approving reviews it, listed as reviewer or not
         try
         {
             foreach (object r in J.L(Api.Get(mr + "/reviewers"), null))
@@ -603,7 +604,8 @@ class BitbucketRepo : Repo
         foreach (object x in J.L(b, "participants"))
         {
             string who = J.S(x, "user.uuid"), name = J.S(x, "user.display_name"), state = J.S(x, "state");
-            if (J.S(x, "role") == "REVIEWER") reviewers.Add(who);
+            // Approving or requesting changes reviews it too: Bitbucket lets anyone do so and lists them as PARTICIPANT only.
+            if (J.S(x, "role") == "REVIEWER" || J.B(x, "approved") || state == "changes_requested") reviewers.Add(who);
             DateTime at = J.T(x, "participated_on");
             if (J.B(x, "approved"))
             {
@@ -1459,6 +1461,18 @@ static class Look
         if (t.TotalHours >= 1) return (int)t.TotalHours + "h " + t.Minutes + "m";
         return Math.Max(0, (int)t.TotalMinutes) + "m";
     }
+
+    // A branch name in at most n characters. The folders before its last / give way first, keeping their start ("featur…/PLAT-12-fix");
+    // then the end of its last part, whose start (often a ticket code) stays.
+    public static string Shorten(string name, int n)
+    {
+        if (name.Length <= n) return name;
+        n = Math.Max(n, 1);
+        int slash = name.LastIndexOf('/'), keep = n - 2 - (name.Length - slash - 1); // characters of the folders that fit before "…/"
+        if (slash > 0 && keep >= 0) return name.Substring(0, keep) + "…/" + name.Substring(slash + 1);
+        string last = name.Substring(slash + 1);
+        return last.Length <= n ? last : last.Substring(0, n - 1) + "…";
+    }
 }
 
 // Opening a PR brings forward a browser tab already showing it (found with UI Automation), or opens a new one.
@@ -1697,6 +1711,10 @@ static class SelfTest
             "o ssh://git@gitlab.com:2222/group/sub/project.git (fetch)", "o https://www.gitlab.com/group/sub/project/ (fetch)" }
             .All(l => Reviewer.Remote(l) == "gitlab.com/group/sub/project") && Reviewer.Remote("origin") == null, "git remote match");
         check(Reviewer.WindowFor(@"D:\Work\Repo\") == "claude-CFE7E0931E", "Claude Launcher window name");
+        const string branch = "feature/team/PLAT-1234-fix-the-thing";
+        check(Look.Shorten(branch, 99) == branch && Look.Shorten(branch, 31) == "featur…/PLAT-1234-fix-the-thing" && Look.Shorten(branch, 25) == "…/PLAT-1234-fix-the-thing"
+            && Look.Shorten(branch, 23) == "PLAT-1234-fix-the-thing" && Look.Shorten(branch, 12) == "PLAT-1234-f…" && Look.Shorten("PLAT-1234-fix", 6) == "PLAT-…"
+            && Look.Shorten(branch, 0) == "…", "branch shortening");
         check(Reviewer.Quote("a b") == "\"a b\"" && Reviewer.Quote(@"x""y") == @"""x\""y""" && Reviewer.Quote(@"C:\d\") == @"""C:\d\\"""
             && Reviewer.Quote(@"a\""b") == @"""a\\\""b""" && Reviewer.WtArg(@"say ""hi""; ok") == @"""say \\\""hi\\\""\; ok""", "command line quoting");
         string prompt = Reviewer.Prompt(Repo.Parse("https://github.com/acme/web"), new Pr { Kind = "github", Repo = "web", Number = 7,

@@ -917,10 +917,16 @@ class MainWindow : Window
         var meta = new WrapPanel { Margin = new Thickness(0, 5, 0, 0) };
         Action<UIElement> add = e => { ((FrameworkElement)e).Margin = new Thickness(0, 0, 8, 2); meta.Children.Add(e); };
         add(Ui.T(p.Repo + " " + p.Ref(), 11.5, Ui.Sub));
-        var branches = new StackPanel { Orientation = Orientation.Horizontal };
+        // The source gets the whole line but the arrow and the target: on its own line if it does not fit after the repository.
+        var branches = new DockPanel();
+        Border target = Branch(p.Target);
+        target.MaxWidth = 170;
+        var arrow = new TextBlock { Text = "→", Foreground = Ui.Dim, FontSize = 12, Margin = new Thickness(5, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center };
+        DockPanel.SetDock(target, Dock.Right);
+        DockPanel.SetDock(arrow, Dock.Right);
+        branches.Children.Add(target);
+        branches.Children.Add(arrow);
         branches.Children.Add(Branch(p.Source));
-        branches.Children.Add(new TextBlock { Text = "→", Foreground = Ui.Dim, FontSize = 12, Margin = new Thickness(5, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center });
-        branches.Children.Add(Branch(p.Target));
         add(branches);
         if (closed)
         {
@@ -964,10 +970,12 @@ class MainWindow : Window
         return card;
     }
 
-    static UIElement Branch(string name)
+    static Border Branch(string name)
     {
         var pill = Ui.Pill(name ?? "?", Ui.Hex("#9DA7B3"), Ui.Hex("#1F2630"), Ui.Mono);
-        pill.MaxWidth = 170;
+        var text = (TextBlock)pill.Child;
+        pill.Child = null; // a child has one parent
+        pill.Child = new BranchName(text);
         pill.ToolTip = name;
         return pill;
     }
@@ -1452,7 +1460,7 @@ static class Demo
         };
         Pr a = pr(0, 482, "Cache shader variants per material", "feature/shader-cache", "main", 26.4);
         a.Approved = a.Mergeable = true; a.Ci = "success"; a.HasReviewers = true;
-        Pr b = pr(1, 97, "Retry uploads when the storage times out", "fix/upload-retry", "develop", 5.2);
+        Pr b = pr(1, 97, "Retry uploads when the storage times out", "feature/platform/PLAT-212-retry-uploads-when-the-storage-times-out", "develop", 5.2);
         b.Approved = true; b.Ci = "pending"; b.Unresolved = 1; b.HasReviewers = true;
         Pr c = pr(2, 1204, "Rework the settings dialog layout", "feature/settings-ui", "develop", 2.6);
         c.HasReviewers = true;
@@ -1503,5 +1511,22 @@ static class Demo
         var png = new PngBitmapEncoder();
         png.Frames.Add(BitmapFrame.Create(bitmap));
         using (FileStream out_ = File.Create(file)) png.Save(out_);
+    }
+}
+
+// A branch name that fits the width it is given, shortened by Look.Shorten. Its font is monospaced: the width is per character.
+class BranchName : Decorator
+{
+    readonly TextBlock text;
+    readonly string full;
+    public BranchName(TextBlock text) { this.text = text; full = text.Text; Child = text; }
+
+    protected override Size MeasureOverride(Size available)
+    {
+        text.Text = full;
+        text.Measure(new Size(double.PositiveInfinity, available.Height));
+        double width = text.DesiredSize.Width;
+        if (width > available.Width && full.Length > 0) text.Text = Look.Shorten(full, (int)(available.Width * full.Length / width));
+        return base.MeasureOverride(available);
     }
 }

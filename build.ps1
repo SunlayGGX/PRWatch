@@ -9,7 +9,7 @@ $dist = Join-Path $PSScriptRoot 'dist'
 New-Item -ItemType Directory -Force $build, $dist | Out-Null
 
 # Bump for a release; its GitHub release tag must be v<version>. Builds of one version are told apart by build time.
-$version = '0.0.6'
+$version = '0.0.7'
 $built = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $info = Join-Path $build 'BuildInfo.cs'
 Set-Content -Encoding UTF8 $info @"
