@@ -27,6 +27,10 @@ which one needs you.
   While it runs, the row shows a spinning icon (yellow: Claude waits for you), then a green check when the review is done; PR
   Watch reads this from Claude Code's session list (`~\.claude\sessions`). Click the icon, or **Right-click > See agent report**,
   to bring its window or tab forward. The icon goes when the session ends.
+- **Right-click > Ask Claude to fix the comments** (pull requests you wrote) opens the same kind of session, which works through the
+  review comments: it checks out the branch in your clone (and stops to ask if the clone has uncommitted changes), investigates
+  each open comment, fixes what needs fixing, runs the tests, and reports what it did per comment. It commits, pushes, replies to
+  or resolves comments only when you ask it to in that session. Same effort, Claude Launcher and progress icon as reviews.
 - **Right-click > Hide PR** moves a pull request to a *Hidden* subgroup at the bottom of its group, folded until you click it.
   **Right-click > Unhide** brings it back. Hidden pull requests are remembered across restarts.
 
@@ -129,7 +133,7 @@ the defaults). A release is tagged `v<version>` and carries `PRWatchSetup.exe` a
 Other switches: `PRWatch.exe /poll <url>` prints what one repository reads as (output redirected), `PRWatch.exe /demo <folder>`
 draws the panel with sample data to `panel.png` and `settings.png`.
 
-## Limits (0.0.8)
+## Limits (0.0.9)
 
 - Bitbucket Server / Data Center is not read through its API (Claude can read it).
 - First 50 open pull requests per GitHub repository, 100 per GitLab project.

@@ -125,7 +125,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
         <a class="btn primary" href="https://github.com/SunlayGGX/PRWatch/releases/latest/download/PRWatchSetup.exe">Download for Windows</a>
         <a class="btn ghost" href="https://github.com/SunlayGGX/PRWatch">View the source</a>
       </div>
-      <p class="meta"><span class="tag">v0.0.8</span><span>Windows 10 / 11</span><span>Free</span><span>About 200 KB</span><span>Updates itself</span></p>
+      <p class="meta"><span class="tag">v0.0.9</span><span>Windows 10 / 11</span><span>Free</span><span>About 200 KB</span><span>Updates itself</span></p>
     </div>
     <div class="shots" aria-label="Screenshots">
       <img class="back" src="settings.png" alt="PR Watch settings: watched repositories, popups, check intervals">
@@ -180,11 +180,12 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
 </div></section>
 
 <section id="review"><div class="wrap">
-  <h2>Right-click: assign, review, hide</h2>
+  <h2>Right-click: assign, review, fix, hide</h2>
   <div class="grid">
     <div class="card"><h3>Assign to me</h3><p>On a pull request nobody reviews yet: PR Watch adds you as a reviewer (as assignee where GitHub will not let you request your own review), and it moves to <i>Assigned</i>.</p></div>
     <div class="card"><h3>Ask Claude to review</h3><p>Opens a Claude Code session that reviews the pull request and reports to you there; it posts nothing unless you ask it to. Pick its effort and what it should focus on in Settings; the effort applies to that session only.
       When Claude Launcher runs and one of its projects is a clone of the repository, the session opens as a tab of that project's window and reads the change in the clone.</p></div>
+    <div class="card"><h3>Ask Claude to fix the comments</h3><p>On a pull request you wrote: a Claude Code session checks out its branch in your clone, investigates each open review comment, fixes what needs fixing, runs the tests and tells you what it did for each one. It commits, pushes and replies only when you ask it to.</p></div>
     <div class="card"><h3>Its progress</h3><p>A spinning icon on the row while Claude works (yellow when it waits for you), a green check once its review is done. Click it, or <i>See agent report</i>, to bring its window forward. It goes when you close that session.</p></div>
     <div class="card"><h3>Hide PR</h3><p>Moves a pull request to a folded <i>Hidden</i> row at the bottom of its group, remembered across restarts. <i>Unhide</i> brings it back.</p></div>
   </div>
@@ -241,7 +242,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
 </div></section>
 
 <div class="wrap"><footer>
-  <span>PR Watch 0.0.8 · by SunlayGGX</span>
+  <span>PR Watch 0.0.9 · by SunlayGGX</span>
   <span><a href="https://github.com/SunlayGGX/PRWatch/releases">Releases</a> · <a href="https://github.com/SunlayGGX/PRWatch/issues">Issues</a></span>
 </footer></div>
 </body>

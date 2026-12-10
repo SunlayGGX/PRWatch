@@ -1093,13 +1093,15 @@ static class Merger
     }
 }
 
-// "Ask Claude to review": an interactive Claude Code session the user watches. In the repository's clone when Claude Launcher has
-// one as a project (opened in that project's Windows Terminal window when Claude Launcher runs), else in a console window of its own.
+// "Ask Claude to review" and "Ask Claude to fix the comments": an interactive Claude Code session the user watches. In the
+// repository's clone when Claude Launcher has one as a project (opened in that project's Windows Terminal window when Claude Launcher
+// runs), else in a console window of its own.
 class Review
 {
     public string Session, Where; // Session: the Claude Code session id PR Watch gave it
     public DateTime Started;
     public bool Worked; // seen busy: idle after that means its review is done
+    public bool Fix; // it works on the pull request's comments, not a review
     [ScriptIgnore] public int Pid, Misses;
     [ScriptIgnore] public string Status; // busy, waiting or idle, as Claude Code reports it; null when not found
 }
@@ -1112,7 +1114,8 @@ static class Reviewer
     static readonly string[] ReadOnly = { "Bash(git fetch:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git merge-base:*)",
         "Bash(git rev-parse:*)", "Bash(gh pr view:*)", "Bash(gh pr diff:*)", "Bash(gh pr checks:*)", "Bash(glab mr view:*)", "Bash(glab mr diff:*)" };
 
-    public static Review Start(Pr p, string effort, string notes, bool inLauncher)
+    // fix: work on its comments instead of reviewing it.
+    public static Review Start(Pr p, bool fix, string effort, string notes, bool inLauncher)
     {
         Repo r = Repo.Parse(p.Watch);
         string project, folder = Clone(r, out project);
@@ -1127,10 +1130,10 @@ static class Reviewer
         // claude.exe itself: through cmd (npm's claude.cmd) the prompt could not hold line breaks.
         string exe = Cli.Find("claude") ?? Cli.Find(@"node_modules\@anthropic-ai\claude-code\bin\claude");
         if (exe == null) throw new InvalidOperationException("Claude Code is not installed: claude.exe is not on the PATH.");
-        string name = Regex.Replace("Review " + p.Repo + " " + p.Ref(), "[^\\w .#!-]", "");
+        string name = Regex.Replace((fix ? "Fix " : "Review ") + p.Repo + " " + p.Ref(), "[^\\w .#!-]", "");
         var args = new List<string> { "--effort", Efforts.Contains(effort) ? effort : "high", "--session-id", id, "-n", name, "--settings", settings,
-            Prompt(r, p, notes, folder != null) };
-        var review = new Review { Session = id, Started = DateTime.UtcNow };
+            fix ? FixPrompt(r, p, folder != null) : Prompt(r, p, notes, folder != null) };
+        var review = new Review { Session = id, Started = DateTime.UtcNow, Fix = fix };
         bool launcher = inLauncher && folder != null && Process.GetProcessesByName("ClaudeLauncher").Length > 0;
         if (launcher)
             try
@@ -1166,6 +1169,25 @@ static class Reviewer
             + "and give a verdict: ready to merge, or what must change first.\n"
             + "Do not post comments, approve, request changes or push anything unless I ask you to."
             + (string.IsNullOrWhiteSpace(notes) ? "" : "\n\nWhat I want you to focus on:\n" + notes.Trim());
+    }
+
+    // The first message of a session that works through the comments on the user's own pull request, in their clone.
+    public static string FixPrompt(Repo r, Pr p, bool clone)
+    {
+        return "Work through the review comments on my pull request: " + p.Url + "\n"
+            + r.Site + " " + p.Repo + " " + p.Ref() + " \"" + p.Title + "\", " + p.Source + " into " + p.Target + ".\n\n"
+            + "Read its discussion and every review comment and thread on " + r.Site + ", resolved ones included only to know what was already "
+            + "settled. " + Claude.How + "\n"
+            + (clone ? "This folder is my clone of the repository. Run git status first: if it has uncommitted changes, stop and ask me what to do "
+                + "with them. Then fetch branch " + p.Source + " from its remote for " + r.Host + "/" + r.Slug + " and check it out (gh pr checkout or "
+                + "glab mr checkout also do it, a fork's branch included).\n"
+                : "This folder is not a clone of the repository: ask me where mine is, or whether to clone it, before you change anything.\n")
+            + "\nFor each comment that is still open, investigate before you act: read the code it is about and what calls it, and decide whether "
+            + "it is right. Fix what needs fixing, in the style of the code around it, and nothing else. When a comment is wrong, unclear or "
+            + "needs a decision from me, do not change the code: tell me why.\n"
+            + "Build and run the tests when the project has them.\n"
+            + "Then report each comment: what you changed, with file and line, or why you left it.\n"
+            + "Do not commit, push, reply to or resolve comments until I ask you to.";
     }
 
     // One argument as Windows programs split their command line: backslashes before a quote are doubled.
@@ -1726,6 +1748,11 @@ static class SelfTest
             Url = "https://github.com/acme/web/pull/7", Title = "T", Author = "a", Source = "s", Target = "main" }, " Focus on X \n", true);
         check(prompt.StartsWith("Review this pull request: https://github.com/acme/web/pull/7\n") && prompt.Contains("Fetch pull/7/head")
             && prompt.EndsWith("focus on:\nFocus on X"), "review prompt");
+        string fixPrompt = Reviewer.FixPrompt(Repo.Parse("https://github.com/acme/web"), new Pr { Kind = "github", Repo = "web", Number = 7,
+            Url = "https://github.com/acme/web/pull/7", Title = "T", Source = "fix/x", Target = "main" }, true);
+        check(fixPrompt.StartsWith("Work through the review comments on my pull request: https://github.com/acme/web/pull/7\n")
+            && fixPrompt.Contains("fetch branch fix/x from its remote for github.com/acme/web") && fixPrompt.Contains("git status")
+            && !Reviewer.FixPrompt(Repo.Parse("https://github.com/acme/web"), new Pr { Kind = "github" }, false).Contains("git status"), "fix prompt");
 
         check(Updater.Newer("1.2.0", "1.1.9+20261202T000000Z") && Updater.Newer("1.1.0+20261203T000000Z", "1.1.0+20261202T000000Z")
             && !Updater.Newer("1.1.0", "1.1.0+20261202T000000Z") && !Updater.Newer(null, "1.0.0"), "update order");
