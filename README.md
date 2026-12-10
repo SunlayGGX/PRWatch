@@ -12,7 +12,7 @@ which one needs you.
 - **Author**: pull requests you wrote. **Assigned**: the ones you review. **Unassigned**: open ones with no reviewer yet (plain list).
   **Closed**: merged or declined since the last check, greyed out with the result; *Clear all* or the × removes them, and they go by
   themselves after a day.
-- Each row: title, repository and number, branch → target, how long it has been open, unresolved comments.
+- Each row: title, the author's picture (their name when there is none), repository and number, branch → target, how long it has been open, unresolved comments.
 - **Click** a pull request: the browser tab already showing it comes forward (found with UI Automation in Chrome, Edge, Brave, Vivaldi,
   Opera, Firefox), or a new tab opens.
 - **Right-click > Assign to me** (pull requests nobody reviews yet) adds you as a reviewer; where GitHub refuses a self-requested
@@ -129,7 +129,7 @@ the defaults). A release is tagged `v<version>` and carries `PRWatchSetup.exe` a
 Other switches: `PRWatch.exe /poll <url>` prints what one repository reads as (output redirected), `PRWatch.exe /demo <folder>`
 draws the panel with sample data to `panel.png` and `settings.png`.
 
-## Limits (0.0.7)
+## Limits (0.0.8)
 
 - Bitbucket Server / Data Center is not read through its API (Claude can read it).
 - First 50 open pull requests per GitHub repository, 100 per GitLab project.

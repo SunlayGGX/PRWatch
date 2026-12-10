@@ -916,6 +916,7 @@ class MainWindow : Window
         text.Children.Add(title);
         var meta = new WrapPanel { Margin = new Thickness(0, 5, 0, 0) };
         Action<UIElement> add = e => { ((FrameworkElement)e).Margin = new Thickness(0, 0, 8, 2); meta.Children.Add(e); };
+        add(Author(p));
         add(Ui.T(p.Repo + " " + p.Ref(), 11.5, Ui.Sub));
         // The source gets the whole line but the arrow and the target: on its own line if it does not fit after the repository.
         var branches = new DockPanel();
@@ -968,6 +969,36 @@ class MainWindow : Window
         menu.Closed += delegate { menuOpen = false; };
         card.ContextMenu = menu;
         return card;
+    }
+
+    // Authors' pictures by URL, each downloaded once; null: it did not load, the name stands in.
+    static readonly Dictionary<string, BitmapImage> avatars = new Dictionary<string, BitmapImage>();
+
+    // The author's picture, or their name when they have none or it does not load.
+    static UIElement Author(Pr p)
+    {
+        string name = p.AuthorName ?? p.Author ?? "?";
+        var box = new Border { ToolTip = "By " + name, Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Center };
+        Action asName = () => box.Child = new TextBlock { Text = name, FontSize = 11.5, Foreground = Ui.Sub, MaxWidth = 140, TextTrimming = TextTrimming.CharacterEllipsis };
+        BitmapImage image = null;
+        Uri uri;
+        // http(s) only: a file or UNC address from the server would make Windows open it, or send the user's credentials to it
+        if (p.Avatar != null && !avatars.TryGetValue(p.Avatar, out image) && Uri.TryCreate(p.Avatar, UriKind.Absolute, out uri)
+            && (uri.Scheme == "https" || uri.Scheme == "http"))
+        {
+            image = new BitmapImage();
+            image.BeginInit();
+            image.UriSource = uri;
+            image.DecodePixelWidth = 32;
+            image.EndInit();
+            avatars[p.Avatar] = image;
+        }
+        if (image == null) { asName(); return box; }
+        EventHandler<ExceptionEventArgs> failed = delegate { avatars[p.Avatar] = null; asName(); };
+        image.DownloadFailed += failed;
+        image.DecodeFailed += failed;
+        box.Child = new Ellipse { Width = 16, Height = 16, Fill = new ImageBrush(image), Stroke = Ui.Edge, StrokeThickness = 1 };
+        return box;
     }
 
     static Border Branch(string name)

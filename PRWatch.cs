@@ -29,7 +29,7 @@ class Ev { public string Who, Name, Kind; public DateTime At; } // Kind: comment
 
 class Pr
 {
-    public string Key, Watch, Kind, Repo, Url, Title, Source, Target, Author, AuthorName, Me, MergeMethod;
+    public string Key, Watch, Kind, Repo, Url, Title, Source, Target, Author, AuthorName, Avatar, Me, MergeMethod; // Avatar: the author's picture URL, or null
     public string State = "open", Ci = "none"; // State: open, merged, declined. Ci (latest commit): success, pending, failed, none
     public int Number, Unresolved;
     public DateTime Created, Updated, ClosedAt;
@@ -359,7 +359,7 @@ class GitHubRepo : Repo
   viewerDefaultMergeMethod
   pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes {
     number title url isDraft createdAt updatedAt headRefName baseRefName isCrossRepository mergeable reviewDecision
-    author { login }
+    author { login avatarUrl(size: 32) ... on User { name } }
     assignees(first: 10) { nodes { login } }
     reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } }
     latestOpinionatedReviews(first: 20) { nodes { author { login } state } }
@@ -399,7 +399,9 @@ class GitHubRepo : Repo
         p.Source = J.S(n, "headRefName");
         p.Target = J.S(n, "baseRefName");
         p.SameRepo = !J.B(n, "isCrossRepository");
-        p.Author = p.AuthorName = J.S(n, "author.login");
+        p.Author = J.S(n, "author.login");
+        p.AuthorName = string.IsNullOrEmpty(J.S(n, "author.name")) ? p.Author : J.S(n, "author.name");
+        p.Avatar = J.S(n, "author.avatarUrl");
         p.MergeMethod = method;
         var reviewers = new List<string>();
         reviewers.AddRange(J.L(n, "assignees.nodes").Select(a => J.S(a, "login")));
@@ -495,6 +497,7 @@ class GitLabRepo : Repo
         p.SameRepo = J.I(m, "source_project_id") == J.I(m, "target_project_id");
         p.Author = J.S(m, "author.username");
         p.AuthorName = J.S(m, "author.name");
+        p.Avatar = J.S(m, "author.avatar_url");
         p.Conflicts = J.B(m, "has_conflicts");
         var reviewers = J.L(m, "reviewers").Concat(J.L(m, "assignees")).Select(u => J.S(u, "username")).ToList();
 
@@ -600,6 +603,7 @@ class BitbucketRepo : Repo
         p.SameRepo = J.S(b, "source.repository.full_name") == J.S(b, "destination.repository.full_name");
         p.Author = J.S(b, "author.uuid");
         p.AuthorName = J.S(b, "author.display_name");
+        p.Avatar = J.S(b, "author.links.avatar.href");
         var reviewers = J.L(b, "reviewers").Select(r => J.S(r, "uuid")).ToList();
         foreach (object x in J.L(b, "participants"))
         {
@@ -1660,7 +1664,7 @@ static class SelfTest
         // alice wrote it; bob commented, alice answered; carol approved; one thread open; checks green.
         string node = "{\"number\":7,\"title\":\"Fix it\",\"url\":\"u\",\"isDraft\":false,\"createdAt\":\"2026-01-01T10:00:00Z\",\"updatedAt\":\"2026-01-01T12:00:00Z\","
             + "\"headRefName\":\"fix\",\"baseRefName\":\"main\",\"isCrossRepository\":false,\"mergeable\":\"MERGEABLE\",\"reviewDecision\":null,"
-            + "\"author\":{\"login\":\"alice\"},\"assignees\":{\"nodes\":[]},\"reviewRequests\":{\"nodes\":[{\"requestedReviewer\":{\"login\":\"bob\"}}]},"
+            + "\"author\":{\"login\":\"alice\",\"name\":\"Alice A\",\"avatarUrl\":\"https://x/a\"},\"assignees\":{\"nodes\":[]},\"reviewRequests\":{\"nodes\":[{\"requestedReviewer\":{\"login\":\"bob\"}}]},"
             + "\"latestOpinionatedReviews\":{\"nodes\":[{\"author\":{\"login\":\"carol\"},\"state\":\"APPROVED\"}]},"
             + "\"reviews\":{\"nodes\":[{\"author\":{\"login\":\"bob\"},\"state\":\"COMMENTED\",\"submittedAt\":\"2026-01-01T11:00:00Z\"}]},"
             + "\"comments\":{\"nodes\":[{\"author\":{\"login\":\"alice\"},\"createdAt\":\"2026-01-01T11:30:00Z\"}]},"
@@ -1670,6 +1674,7 @@ static class SelfTest
         Pr asBob = gh.Read(J.Parse(node), "bob", "SQUASH"), asAlice = gh.Read(J.Parse(node), "alice", "SQUASH");
         check(asBob.Group() == "assigned" && asBob.Unresolved == 1 && asBob.Approved && asBob.Ci == "success" && Look.Icon(asBob) == "pending", "github reviewer view");
         check(asAlice.Group() == "author" && Look.Icon(asAlice) == "ready" && asAlice.Ref() == "#7", "github author view");
+        check(asAlice.AuthorName == "Alice A" && asAlice.Avatar == "https://x/a", "github author name and avatar");
 
         var s = new Settings();
         DateTime t0 = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
