@@ -632,11 +632,12 @@ class BitbucketRepo : Repo
             p.Events.Add(Event(J.S(c, "user.uuid"), J.S(c, "user.display_name"), "comment", J.T(c, "created_on")));
         }
         p.Place(me, reviewers);
-        if (p.IsAuthor && p.Approved) // CI and conflicts only matter for the author's approved PRs
+        // Conflicts matter on all the author's PRs (Ask Claude to resolve conflicts), CI only on the approved ones
+        if (p.IsAuthor) p.Conflicts = Pages(pr + "/diffstat?pagelen=500").Any(d => J.S(d, "status") == "merge conflict");
+        if (p.IsAuthor && p.Approved)
         {
             var states = Pages(Base + "/commit/" + J.S(b, "source.commit.hash") + "/statuses?pagelen=100").Select(s => J.S(s, "state")).ToList();
             p.Ci = Ci(states.Count > 0, states.Any(s => s == "FAILED" || s == "STOPPED"), states.Any(s => s == "INPROGRESS"));
-            p.Conflicts = Pages(pr + "/diffstat?pagelen=500").Any(d => J.S(d, "status") == "merge conflict");
             p.Mergeable = !p.Conflicts && (p.Ci == "success" || p.Ci == "none") && !p.Draft;
         }
         return p;
@@ -1093,7 +1094,7 @@ static class Merger
     }
 }
 
-// "Ask Claude to review" and "Ask Claude to fix the comments": an interactive Claude Code session the user watches. In the
+// "Ask Claude to review", "to fix the comments" and "to resolve conflicts": an interactive Claude Code session the user watches. In the
 // repository's clone when Claude Launcher has one as a project (opened in that project's Windows Terminal window when Claude Launcher
 // runs), else in a console window of its own.
 class Review
@@ -1101,7 +1102,7 @@ class Review
     public string Session, Where; // Session: the Claude Code session id PR Watch gave it
     public DateTime Started;
     public bool Worked; // seen busy: idle after that means its review is done
-    public bool Fix; // it works on the pull request's comments, not a review
+    public string Job = "review"; // review, fix (the comments) or conflicts (resolve them)
     [ScriptIgnore] public int Pid, Misses;
     [ScriptIgnore] public string Status; // busy, waiting or idle, as Claude Code reports it; null when not found
 }
@@ -1114,8 +1115,8 @@ static class Reviewer
     static readonly string[] ReadOnly = { "Bash(git fetch:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git merge-base:*)",
         "Bash(git rev-parse:*)", "Bash(gh pr view:*)", "Bash(gh pr diff:*)", "Bash(gh pr checks:*)", "Bash(glab mr view:*)", "Bash(glab mr diff:*)" };
 
-    // fix: work on its comments instead of reviewing it.
-    public static Review Start(Pr p, bool fix, string effort, string notes, bool inLauncher)
+    // job: review, fix (its comments) or conflicts (resolve them).
+    public static Review Start(Pr p, string job, string effort, string notes, bool inLauncher)
     {
         Repo r = Repo.Parse(p.Watch);
         string project, folder = Clone(r, out project);
@@ -1130,10 +1131,10 @@ static class Reviewer
         // claude.exe itself: through cmd (npm's claude.cmd) the prompt could not hold line breaks.
         string exe = Cli.Find("claude") ?? Cli.Find(@"node_modules\@anthropic-ai\claude-code\bin\claude");
         if (exe == null) throw new InvalidOperationException("Claude Code is not installed: claude.exe is not on the PATH.");
-        string name = Regex.Replace((fix ? "Fix " : "Review ") + p.Repo + " " + p.Ref(), "[^\\w .#!-]", "");
+        string name = Regex.Replace((job == "fix" ? "Fix " : job == "conflicts" ? "Conflicts " : "Review ") + p.Repo + " " + p.Ref(), "[^\\w .#!-]", "");
         var args = new List<string> { "--effort", Efforts.Contains(effort) ? effort : "high", "--session-id", id, "-n", name, "--settings", settings,
-            fix ? FixPrompt(r, p, folder != null) : Prompt(r, p, notes, folder != null) };
-        var review = new Review { Session = id, Started = DateTime.UtcNow, Fix = fix };
+            job == "fix" ? FixPrompt(r, p, folder != null) : job == "conflicts" ? ConflictsPrompt(r, p, folder != null) : Prompt(r, p, notes, folder != null) };
+        var review = new Review { Session = id, Started = DateTime.UtcNow, Job = job };
         bool launcher = inLauncher && folder != null && Process.GetProcessesByName("ClaudeLauncher").Length > 0;
         if (launcher)
             try
@@ -1174,20 +1175,42 @@ static class Reviewer
     // The first message of a session that works through the comments on the user's own pull request, in their clone.
     public static string FixPrompt(Repo r, Pr p, bool clone)
     {
-        return "Work through the review comments on my pull request: " + p.Url + "\n"
-            + r.Site + " " + p.Repo + " " + p.Ref() + " \"" + p.Title + "\", " + p.Source + " into " + p.Target + ".\n\n"
+        return "Work through the review comments on my pull request: " + p.Url + "\n" + About(r, p)
             + "Read its discussion and every review comment and thread on " + r.Site + ", resolved ones included only to know what was already "
-            + "settled. " + Claude.How + "\n"
-            + (clone ? "This folder is my clone of the repository. Run git status first: if it has uncommitted changes, stop and ask me what to do "
-                + "with them. Then fetch branch " + p.Source + " from its remote for " + r.Host + "/" + r.Slug + " and check it out (gh pr checkout or "
-                + "glab mr checkout also do it, a fork's branch included).\n"
-                : "This folder is not a clone of the repository: ask me where mine is, or whether to clone it, before you change anything.\n")
+            + "settled. " + Claude.How + "\n" + Checkout(r, p, clone)
             + "\nFor each comment that is still open, investigate before you act: read the code it is about and what calls it, and decide whether "
             + "it is right. Fix what needs fixing, in the style of the code around it, and nothing else. When a comment is wrong, unclear or "
             + "needs a decision from me, do not change the code: tell me why.\n"
             + "Build and run the tests when the project has them.\n"
             + "Then report each comment: what you changed, with file and line, or why you left it.\n"
             + "Do not commit, push, reply to or resolve comments until I ask you to.";
+    }
+
+    // The first message of a session that resolves the conflicts between the user's own pull request and its target branch.
+    public static string ConflictsPrompt(Repo r, Pr p, bool clone)
+    {
+        return "Resolve conflicts blocking PR " + p.Url + "\n" + About(r, p) + Checkout(r, p, clone)
+            + "\nMerge " + p.Target + " into it; if the repository's history shows its pull requests are rebased instead, ask me which I want "
+            + "first. For each conflict, read both sides and the commits that made them (git log on each branch) to understand what each "
+            + "change meant, and keep both. Take one side only when the other is obsolete, and tell me so.\n"
+            + "Build and run the tests when the project has them.\n"
+            + "Then report each conflicted file: how you resolved it and why.\n"
+            + "Conclude the merge with a commit, but do not push until I ask you to.";
+    }
+
+    // The pull request in one line, for the first message.
+    static string About(Repo r, Pr p)
+    {
+        return r.Site + " " + p.Repo + " " + p.Ref() + " \"" + p.Title + "\", " + p.Source + " into " + p.Target + ".\n\n";
+    }
+
+    // Getting the pull request's branch into the user's clone without losing their work, or finding a clone first.
+    static string Checkout(Repo r, Pr p, bool clone)
+    {
+        return clone ? "This folder is my clone of the repository. Run git status first: if it has uncommitted changes, stop and ask me what to "
+            + "do with them. Then fetch branches " + p.Source + " and " + p.Target + " from its remote for " + r.Host + "/" + r.Slug + " and check "
+            + "out " + p.Source + " (gh pr checkout or glab mr checkout also do it, a fork's branch included).\n"
+            : "This folder is not a clone of the repository: ask me where mine is, or whether to clone it, before you change anything.\n";
     }
 
     // One argument as Windows programs split their command line: backslashes before a quote are doubled.
@@ -1748,11 +1771,14 @@ static class SelfTest
             Url = "https://github.com/acme/web/pull/7", Title = "T", Author = "a", Source = "s", Target = "main" }, " Focus on X \n", true);
         check(prompt.StartsWith("Review this pull request: https://github.com/acme/web/pull/7\n") && prompt.Contains("Fetch pull/7/head")
             && prompt.EndsWith("focus on:\nFocus on X"), "review prompt");
-        string fixPrompt = Reviewer.FixPrompt(Repo.Parse("https://github.com/acme/web"), new Pr { Kind = "github", Repo = "web", Number = 7,
-            Url = "https://github.com/acme/web/pull/7", Title = "T", Source = "fix/x", Target = "main" }, true);
+        var mineToFix = new Pr { Kind = "github", Repo = "web", Number = 7, Url = "https://github.com/acme/web/pull/7", Title = "T", Source = "fix/x", Target = "main" };
+        string fixPrompt = Reviewer.FixPrompt(Repo.Parse("https://github.com/acme/web"), mineToFix, true);
         check(fixPrompt.StartsWith("Work through the review comments on my pull request: https://github.com/acme/web/pull/7\n")
-            && fixPrompt.Contains("fetch branch fix/x from its remote for github.com/acme/web") && fixPrompt.Contains("git status")
+            && fixPrompt.Contains("fetch branches fix/x and main from its remote for github.com/acme/web") && fixPrompt.Contains("git status")
             && !Reviewer.FixPrompt(Repo.Parse("https://github.com/acme/web"), new Pr { Kind = "github" }, false).Contains("git status"), "fix prompt");
+        string conflictsPrompt = Reviewer.ConflictsPrompt(Repo.Parse("https://github.com/acme/web"), mineToFix, true);
+        check(conflictsPrompt.StartsWith("Resolve conflicts blocking PR https://github.com/acme/web/pull/7\n") && conflictsPrompt.Contains("git status")
+            && conflictsPrompt.Contains("Merge main into it"), "conflicts prompt");
 
         check(Updater.Newer("1.2.0", "1.1.9+20261202T000000Z") && Updater.Newer("1.1.0+20261203T000000Z", "1.1.0+20261202T000000Z")
             && !Updater.Newer("1.1.0", "1.1.0+20261202T000000Z") && !Updater.Newer(null, "1.0.0"), "update order");

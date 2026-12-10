@@ -965,8 +965,9 @@ class MainWindow : Window
         if (review != null) item("See agent report", () => ShowReview(p, review));
         else if (!closed)
         {
-            item("Ask Claude to review", () => AskReview(p, false));
-            if (p.IsAuthor) item("Ask Claude to fix the comments", () => AskReview(p, true));
+            item("Ask Claude to review", () => AskReview(p, "review", "Ask Claude to review"));
+            if (p.IsAuthor) item("Ask Claude to fix the comments", () => AskReview(p, "fix", "Ask Claude to fix the comments"));
+            if (p.IsAuthor && p.Conflicts) item("Ask Claude to resolve conflicts", () => AskReview(p, "conflicts", "Ask Claude to resolve conflicts"));
         }
         item(hidden ? "Unhide" : "Hide PR", () => SetHidden(p, !hidden));
         menu.Opened += delegate { menuOpen = true; };
@@ -1093,26 +1094,32 @@ class MainWindow : Window
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
-    // fix: Claude works on the comments of the user's pull request instead of reviewing it.
-    void AskReview(Pr p, bool fix)
+    // job: review, fix (the comments of the user's pull request) or conflicts (resolve them). title: the menu item, for errors.
+    void AskReview(Pr p, string job, string title)
     {
         footer.Text = "Starting Claude on " + p.Repo + " " + p.Ref() + "…";
         string effort = settings.ReviewEffort, notes = settings.ReviewNotes;
         bool inLauncher = settings.ReviewInLauncher;
-        Task.Run(() => Reviewer.Start(p, fix, effort, notes, inLauncher)).ContinueWith(t =>
+        Task.Run(() => Reviewer.Start(p, job, effort, notes, inLauncher)).ContinueWith(t =>
         {
             if (t.IsFaulted)
             {
-                Dialog.Ask(this, fix ? "Ask Claude to fix the comments" : "Ask Claude to review", "Claude could not be started: " + t.Exception.InnerException.Message, "OK");
+                Dialog.Ask(this, title, "Claude could not be started: " + t.Exception.InnerException.Message, "OK");
                 UpdateFooter();
                 return;
             }
             state.Reviews[p.Key] = t.Result;
             App.SaveState(state);
             reviewTimer.Start();
-            footer.Text = (fix ? "Claude works on the comments of " : "Claude reviews ") + p.Repo + " " + p.Ref() + " " + t.Result.Where + ", with " + effort + " effort.";
+            footer.Text = "Claude is " + Doing(job) + " " + p.Repo + " " + p.Ref() + " " + t.Result.Where + ", with " + effort + " effort.";
             Render();
         }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    // What a Claude session does to a pull request, before its name: "Claude is reviewing web #7".
+    static string Doing(string job)
+    {
+        return job == "fix" ? "working on the comments of" : job == "conflicts" ? "resolving the conflicts of" : "reviewing";
     }
 
     void ShowReview(Pr p, Review v)
@@ -1145,9 +1152,9 @@ class MainWindow : Window
     FrameworkElement AgentIcon(Pr p, Review v)
     {
         bool done = v.Worked && v.Status == "idle";
-        var b = IconButton("", done ? (v.Fix ? "Claude finished working on the comments" : "Claude finished its review") + ": click to see it"
+        var b = IconButton("", done ? "Claude is done: click to see its report"
             : v.Status == "waiting" ? "Claude waits for you (a permission or a question): click to see it"
-            : (v.Fix ? "Claude is working on the comments" : "Claude is reviewing it") + ": click to see it",
+            : "Claude is " + Doing(v.Job) + " this pull request: click to see it",
             () => ShowReview(p, v));
         var glyph = Ui.Glyph(done ? "" : "", 13, done ? Ui.Green : v.Status == "waiting" ? Ui.Yellow : Ui.Accent);
         if (!done)
@@ -1244,7 +1251,8 @@ class MainWindow : Window
         list.Children.Add(Ui.Caption("CLAUDE REVIEWS"));
         list.Children.Add(Ui.Para("Right-click a pull request > Ask Claude to review opens a Claude Code session that reviews it and reports there; "
             + "it posts nothing unless you ask it to. On yours, Ask Claude to fix the comments opens one that works through its review "
-            + "comments in your clone; it commits, pushes and replies only when you ask.", Ui.Dim, 11.5));
+            + "comments in your clone, and Ask Claude to resolve conflicts (when it has some) merges its target branch in; they push and "
+            + "reply only when you ask.", Ui.Dim, 11.5));
         var effort = new WrapPanel { Margin = new Thickness(2, 6, 2, 4) };
         var effortLabel = Ui.T("Effort", 13, Ui.Text);
         effortLabel.Margin = new Thickness(0, 0, 10, 0);

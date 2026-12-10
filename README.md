@@ -31,6 +31,10 @@ which one needs you.
   review comments: it checks out the branch in your clone (and stops to ask if the clone has uncommitted changes), investigates
   each open comment, fixes what needs fixing, runs the tests, and reports what it did per comment. It commits, pushes, replies to
   or resolves comments only when you ask it to in that session. Same effort, Claude Launcher and progress icon as reviews.
+- **Right-click > Ask Claude to resolve conflicts** (pull requests you wrote that have conflicts) opens the same kind of session,
+  whose first message is `Resolve conflicts blocking PR <url>`: it checks out the branch in your clone (asking first if the clone
+  has uncommitted changes), merges the target branch in (asking first if the repository rebases instead), resolves each conflict
+  keeping what both sides meant, runs the tests, commits the merge and reports per file. It pushes only when you ask.
 - **Right-click > Hide PR** moves a pull request to a *Hidden* subgroup at the bottom of its group, folded until you click it.
   **Right-click > Unhide** brings it back. Hidden pull requests are remembered across restarts.
 
@@ -133,7 +137,7 @@ the defaults). A release is tagged `v<version>` and carries `PRWatchSetup.exe` a
 Other switches: `PRWatch.exe /poll <url>` prints what one repository reads as (output redirected), `PRWatch.exe /demo <folder>`
 draws the panel with sample data to `panel.png` and `settings.png`.
 
-## Limits (0.0.9)
+## Limits (0.0.10)
 
 - Bitbucket Server / Data Center is not read through its API (Claude can read it).
 - First 50 open pull requests per GitHub repository, 100 per GitLab project.
