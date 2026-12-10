@@ -53,7 +53,9 @@ class Pr
     }
 }
 
-class Watch { public string Url, Mode = "api"; } // Mode: api (direct API calls), claude (a hidden Claude Code reads it)
+// Mode: api (direct API calls), claude (a hidden Claude Code reads it). Board: the address of the board its tickets move on (Jira,
+// Trello...), or null; Claude sessions move them there.
+class Watch { public string Url, Mode = "api", Board; }
 class HostAuth { public string Token, Email; } // Token is encrypted for this Windows user (DPAPI); Email: Bitbucket API tokens
 
 class Settings
@@ -632,8 +634,11 @@ class BitbucketRepo : Repo
             p.Events.Add(Event(J.S(c, "user.uuid"), J.S(c, "user.display_name"), "comment", J.T(c, "created_on")));
         }
         p.Place(me, reviewers);
-        // Conflicts matter on all the author's PRs (Ask Claude to resolve conflicts), CI only on the approved ones
-        if (p.IsAuthor) p.Conflicts = Pages(pr + "/diffstat?pagelen=500").Any(d => J.S(d, "status") == "merge conflict");
+        // Conflicts matter on all the author's PRs (Ask Claude to resolve conflicts), CI only on the approved ones. The PR's conflicts
+        // redirect to file-conflicts for its commits: one entry per conflicted file. (Diffstat lost its "merge conflict" status.)
+        if (p.IsAuthor)
+            try { p.Conflicts = Pages(pr + "/conflicts").Any(); }
+            catch (ApiException e) { if (e.Status != 404) throw; } // 404: a commit Bitbucket cannot resolve (a fork's): unknown, none shown
         if (p.IsAuthor && p.Approved)
         {
             var states = Pages(Base + "/commit/" + J.S(b, "source.commit.hash") + "/statuses?pagelen=100").Select(s => J.S(s, "state")).ToList();
@@ -1094,7 +1099,8 @@ static class Merger
     }
 }
 
-// "Ask Claude to review", "to fix the comments" and "to resolve conflicts": an interactive Claude Code session the user watches. In the
+// "Ask Claude to review", "to fix the comments", "to resolve conflicts", "to request changes", and the move of a merged pull request's
+// ticket: an interactive Claude Code session the user watches. In the
 // repository's clone when Claude Launcher has one as a project (opened in that project's Windows Terminal window when Claude Launcher
 // runs), else in a console window of its own.
 class Review
@@ -1102,7 +1108,7 @@ class Review
     public string Session, Where; // Session: the Claude Code session id PR Watch gave it
     public DateTime Started;
     public bool Worked; // seen busy: idle after that means its review is done
-    public string Job = "review"; // review, fix (the comments) or conflicts (resolve them)
+    public string Job = "review"; // review, fix (the comments), conflicts (resolve them), changes (request them) or merged (move its ticket)
     [ScriptIgnore] public int Pid, Misses;
     [ScriptIgnore] public string Status; // busy, waiting or idle, as Claude Code reports it; null when not found
 }
@@ -1115,8 +1121,8 @@ static class Reviewer
     static readonly string[] ReadOnly = { "Bash(git fetch:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git merge-base:*)",
         "Bash(git rev-parse:*)", "Bash(gh pr view:*)", "Bash(gh pr diff:*)", "Bash(gh pr checks:*)", "Bash(glab mr view:*)", "Bash(glab mr diff:*)" };
 
-    // job: review, fix (its comments) or conflicts (resolve them).
-    public static Review Start(Pr p, string job, string effort, string notes, bool inLauncher)
+    // job: as Review.Job. board: the repository's board, or null.
+    public static Review Start(Pr p, string job, string effort, string notes, bool inLauncher, string board)
     {
         Repo r = Repo.Parse(p.Watch);
         string project, folder = Clone(r, out project);
@@ -1131,9 +1137,10 @@ static class Reviewer
         // claude.exe itself: through cmd (npm's claude.cmd) the prompt could not hold line breaks.
         string exe = Cli.Find("claude") ?? Cli.Find(@"node_modules\@anthropic-ai\claude-code\bin\claude");
         if (exe == null) throw new InvalidOperationException("Claude Code is not installed: claude.exe is not on the PATH.");
-        string name = Regex.Replace((job == "fix" ? "Fix " : job == "conflicts" ? "Conflicts " : "Review ") + p.Repo + " " + p.Ref(), "[^\\w .#!-]", "");
+        string name = Regex.Replace((job == "fix" ? "Fix " : job == "conflicts" ? "Conflicts " : job == "changes" ? "Changes " : job == "merged" ? "Ticket "
+            : "Review ") + p.Repo + " " + p.Ref(), "[^\\w .#!-]", "");
         var args = new List<string> { "--effort", Efforts.Contains(effort) ? effort : "high", "--session-id", id, "-n", name, "--settings", settings,
-            job == "fix" ? FixPrompt(r, p, folder != null) : job == "conflicts" ? ConflictsPrompt(r, p, folder != null) : Prompt(r, p, notes, folder != null) };
+            FirstMessage(r, p, job, notes, folder != null, board) };
         var review = new Review { Session = id, Started = DateTime.UtcNow, Job = job };
         bool launcher = inLauncher && folder != null && Process.GetProcessesByName("ClaudeLauncher").Length > 0;
         if (launcher)
@@ -1152,6 +1159,13 @@ static class Reviewer
         using (Process.Start(new ProcessStartInfo(exe, string.Join(" ", args.Select(Quote))) { UseShellExecute = true, WorkingDirectory = folder ?? App.Home })) { }
         review.Where = folder != null ? "in " + folder : "in a new window";
         return review;
+    }
+
+    // The session's first message for job, then what to do with the pull request's ticket when the repository has a board.
+    public static string FirstMessage(Repo r, Pr p, string job, string notes, bool clone, string board)
+    {
+        return (job == "fix" ? FixPrompt(r, p, clone) : job == "conflicts" ? ConflictsPrompt(r, p, clone) : job == "changes" ? ChangesPrompt(r, p)
+            : job == "merged" ? MergedPrompt(r, p) : Prompt(r, p, notes, clone)) + Ticket(p, job, board);
     }
 
     // The session's first message, as the user would type it: the pull request, how to review it, and the focus set in Settings.
@@ -1196,6 +1210,43 @@ static class Reviewer
             + "Build and run the tests when the project has them.\n"
             + "Then report each conflicted file: how you resolved it and why.\n"
             + "Conclude the merge with a commit, but do not push until I ask you to.";
+    }
+
+    // The first message of a session that requests changes on someone else's pull request, from the user's review comments.
+    public static string ChangesPrompt(Repo r, Pr p)
+    {
+        return "Request changes on this pull request: " + p.Url + "\n" + About(r, p)
+            + "Read its discussion and my review comments on " + r.Site + ". " + Claude.How + "\n"
+            + "Then submit a review from me that requests changes, so the pull request shows changes requested. Its text sums up what must "
+            + "change, from my comments that are still open; if I left none, ask me what to ask for. Show me the text and wait for my go before "
+            + "you submit it.\nChange nothing else: no code, no other comment, no approval.";
+    }
+
+    // After a merge, a session that only moves the pull request's ticket (Ticket says how).
+    public static string MergedPrompt(Repo r, Pr p)
+    {
+        return "Move the ticket of pull request " + p.Url + ", merged just now.\n" + About(r, p)
+            + "Change nothing in the repository or on the pull request. Then tell me which ticket you moved, from which column to which.";
+    }
+
+    // What the session does with the pull request's ticket on the repository's board; nothing without a board. Claude moves it, not PR
+    // Watch: a board may have no API Claude can reach but the browser, and its workflow its own transitions and rules.
+    static string Ticket(Pr p, string job, string board)
+    {
+        if (string.IsNullOrWhiteSpace(board)) return "";
+        string move = job == "review" ? "Leave it where it is while you review. If I then ask you to approve the pull request, move it on to the "
+                + "column that follows review (Ready to merge or Testing, for example); if I ask you to request changes, back to the column for work "
+                + "in progress."
+            : job == "fix" ? "Leave it where it is while you work. When I ask you to push the fixes, move it back to the column for review."
+            : job == "conflicts" ? "Resolving conflicts does not change its stage: leave it where it is."
+            : job == "changes" ? "Once the changes are requested, move it back from review to the column for work in progress."
+            : "It was merged: move it on to the column that follows the merge (from review to Testing, for example).";
+        return "\n\nThis repository's tickets are on this board: " + board.Trim() + "\nFind this pull request's ticket there: its key is usually in "
+            + "the branch name (" + p.Source + "), the title or the description. " + move + "\nBefore you move it, learn how the board works: its "
+            + "columns, the transitions its workflow allows from the ticket's status, and its rules (fields to fill, who may move what). Use its MCP "
+            + "connector or API if you have one, else the board in Claude in Chrome. Move it through a transition the workflow offers, not by "
+            + "editing its status, and leave it if it already is in the right column. If you cannot find the ticket or tell which column is right, "
+            + "ask me instead of guessing.";
     }
 
     // The pull request in one line, for the first message.
@@ -1445,7 +1496,8 @@ static class Notify
                     message = (p.AuthorName ?? p.Author) + " replied to your review";
             }
         }
-        if (message == null && s.NotifyStale)
+        // Stale: only to whoever must act, the author when it is their turn, a reviewer while their review is awaited.
+        if (message == null && s.NotifyStale && (group == "author" ? Look.AuthorTurn(p) : !Look.Reviewed(p)))
         {
             DateTime last = Activity(p);
             if (now - last >= Stale && p.StaleFor < last)
@@ -1486,6 +1538,13 @@ static class Look
         if (p.MyApproved) return true;
         DateTime mine = Notify.Newest(p.Events.Where(e => e.Who == p.Me)), author = Notify.Newest(p.Events.Where(e => e.Who == p.Author));
         return (p.MyChanges || mine > DateTime.MinValue) && author <= mine;
+    }
+
+    // The author has something to do: changes requested, approved (merge it), or someone spoke after the author's last word.
+    public static bool AuthorTurn(Pr p)
+    {
+        return p.ChangesRequested || p.Approved
+            || Notify.Newest(p.Events.Where(e => e.Who != p.Author)) > Notify.Newest(p.Events.Where(e => e.Who == p.Author));
     }
 
     public static string Explain(string icon, Pr p)
@@ -1742,6 +1801,20 @@ static class SelfTest
         check(Notify.Check(r2, s, t0.AddMinutes(6)) == "Au replied to your review", "reply told");
         check(Look.Icon(r2) == "pending", "a reply asks for review again");
 
+        // Stale goes to whoever must act: not the reviewer who answered, not the author waiting for a first review.
+        var r3 = new Pr { Author = "au", AuthorName = "Au", Me = "me", IsReviewer = true, HasReviewers = true, Created = t0, Updated = t0 };
+        r3.Events.Add(new Ev { Who = "me", Kind = "comment", At = t0.AddMinutes(1) });
+        Notify.Seed(r3, t0.AddMinutes(2));
+        check(Notify.Check(r3, s, t0.AddMinutes(40)) == null, "reviewer not told while the author's turn");
+        r3.Events.Add(new Ev { Who = "au", Kind = "comment", At = t0.AddMinutes(50) });
+        check(Notify.Check(r3, s, t0.AddMinutes(51)) == "Au replied to your review" && Notify.Check(r3, s, t0.AddMinutes(90)) == "no activity for 30 minutes",
+            "reviewer told stale once it is their turn");
+        var waiting = new Pr { Author = "me", Me = "me", IsAuthor = true, HasReviewers = true, Created = t0, Updated = t0 };
+        Notify.Seed(waiting, t0);
+        check(Notify.Check(waiting, s, t0.AddMinutes(40)) == null, "author not told while waiting for review");
+        waiting.ChangesRequested = true;
+        check(Notify.Check(waiting, s, t0.AddMinutes(41)) == "no activity for 30 minutes", "author told stale on their turn");
+
         var u = new Pr { Author = "x", Me = "me", Created = t0 };
         check(Notify.Check(u, s, t0.AddMinutes(59)) == null && Notify.Check(u, s, t0.AddMinutes(61)) == "no reviewer for over 1 hour"
             && Notify.Check(u, s, t0.AddHours(2)) == null && Notify.Check(u, s, t0.AddHours(5)) == "no reviewer for over 4 hours"
@@ -1779,6 +1852,16 @@ static class SelfTest
         string conflictsPrompt = Reviewer.ConflictsPrompt(Repo.Parse("https://github.com/acme/web"), mineToFix, true);
         check(conflictsPrompt.StartsWith("Resolve conflicts blocking PR https://github.com/acme/web/pull/7\n") && conflictsPrompt.Contains("git status")
             && conflictsPrompt.Contains("Merge main into it"), "conflicts prompt");
+        var web = Repo.Parse("https://github.com/acme/web");
+        const string board = "https://acme.atlassian.net/jira/software/projects/WEB/boards/1";
+        string changesPrompt = Reviewer.FirstMessage(web, mineToFix, "changes", "", true, board);
+        check(changesPrompt.StartsWith("Request changes on this pull request: https://github.com/acme/web/pull/7\n")
+            && changesPrompt.Contains("on this board: " + board + "\n") && changesPrompt.Contains("branch name (fix/x)")
+            && changesPrompt.Contains("back from review"), "changes prompt, with a board");
+        check(Reviewer.FirstMessage(web, mineToFix, "conflicts", "", true, null) == conflictsPrompt
+            && !Reviewer.FirstMessage(web, mineToFix, "changes", "", true, " ").Contains("board"), "no board, no ticket");
+        check(Reviewer.FirstMessage(web, mineToFix, "merged", "", false, "https://trello.com/b/x").Contains("follows the merge")
+            && Reviewer.FirstMessage(web, mineToFix, "review", "", true, board).Contains("approve the pull request, move it on"), "ticket moves by job");
 
         check(Updater.Newer("1.2.0", "1.1.9+20261202T000000Z") && Updater.Newer("1.1.0+20261203T000000Z", "1.1.0+20261202T000000Z")
             && !Updater.Newer("1.1.0", "1.1.0+20261202T000000Z") && !Updater.Newer(null, "1.0.0"), "update order");

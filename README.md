@@ -35,6 +35,16 @@ which one needs you.
   whose first message is `Resolve conflicts blocking PR <url>`: it checks out the branch in your clone (asking first if the clone
   has uncommitted changes), merges the target branch in (asking first if the repository rebases instead), resolves each conflict
   keeping what both sides meant, runs the tests, commits the merge and reports per file. It pushes only when you ask.
+- **Right-click > Ask Claude to request changes** (pull requests you did not write) opens the same kind of session, which reads
+  your review comments, drafts a review that requests changes from them (or asks you what to request when you left none), and
+  submits it once you agree on its text.
+- **Boards**: give a repository the Jira, Trello or other board its tickets move on (Settings > its **Board…** button). Every
+  Claude session above is then also told to find the pull request's ticket there (from the branch name, title or description)
+  and move it: back to work in progress when you request changes or have Claude request them, back to review when the fixes are
+  pushed, on past review when you approve; resolving conflicts leaves it. **Merge to target branch** then starts a session that
+  moves it on after the merge (review to Testing, say). Claude moves it, not PR Watch: it learns the board's columns, transitions
+  and rules first, through its MCP connector or API, else in the browser, and asks you when it can't tell. Without a board,
+  nothing changes.
 - **Right-click > Hide PR** moves a pull request to a *Hidden* subgroup at the bottom of its group, folded until you click it.
   **Right-click > Unhide** brings it back. Hidden pull requests are remembered across restarts.
 
@@ -42,16 +52,22 @@ which one needs you.
 
 Pull requests you wrote:
 - blinking green: approved, checks passed, no conflict. **Right-click > Merge to target branch** merges it (repository's merge method),
-  retargets the open pull requests based on its branch, then deletes the branch (kept when it lives in a fork).
+  retargets the open pull requests based on its branch, then deletes the branch (kept when it lives in a fork). With a board,
+  Claude then moves its ticket (see *Boards*).
 - green with a yellow core: approved, but checks are running or failed, or there are conflicts.
 - yellow: no review yet. Red: changes requested.
 
 Pull requests you review: white while your review is awaited, green once you approved, commented or requested changes (white again
 when the author answers you).
 
+A red warning sign under the icon: the pull request conflicts with its target branch (on yours, **Right-click > Ask Claude to
+resolve conflicts**). Bitbucket is checked for conflicts on the pull requests you wrote only.
+
 ## Popups (Settings, each can be switched off; *Windows popups* switches them all)
 
-- a pull request you wrote or review had no activity for 30 minutes;
+- a pull request waiting for you had no activity for 30 minutes: one you wrote when it is your turn (changes requested,
+  approved, or someone spoke after your last word), one you review while your review is awaited. Not while the other side has
+  to act;
 - someone commented, approved or requested changes on your pull request;
 - the author replied to your review;
 - someone else's pull request has no reviewer after 1 hour, 4 hours, 1 day.
@@ -137,7 +153,7 @@ the defaults). A release is tagged `v<version>` and carries `PRWatchSetup.exe` a
 Other switches: `PRWatch.exe /poll <url>` prints what one repository reads as (output redirected), `PRWatch.exe /demo <folder>`
 draws the panel with sample data to `panel.png` and `settings.png`.
 
-## Limits (0.0.10)
+## Limits (0.0.11)
 
 - Bitbucket Server / Data Center is not read through its API (Claude can read it).
 - First 50 open pull requests per GitHub repository, 100 per GitLab project.

@@ -901,13 +901,17 @@ class MainWindow : Window
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition());
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        if (icon != null)
+        var status = new StackPanel { Margin = new Thickness(0, 3, 12, 0), VerticalAlignment = VerticalAlignment.Top };
+        if (icon != null) status.Children.Add(StateIcon(icon, p));
+        if (p.Conflicts && !closed)
         {
-            FrameworkElement dot = StateIcon(icon, p);
-            dot.Margin = new Thickness(0, 3, 12, 0);
-            dot.VerticalAlignment = VerticalAlignment.Top;
-            grid.Children.Add(dot);
+            var conflict = Ui.Glyph("", 12, Ui.Red); // warning sign, under the state
+            conflict.HorizontalAlignment = HorizontalAlignment.Center;
+            conflict.Margin = new Thickness(0, icon != null ? 6 : 0, 0, 0);
+            conflict.ToolTip = "Conflicts with " + p.Target + (p.IsAuthor ? ". Right-click > Ask Claude to resolve conflicts." : ".");
+            status.Children.Add(conflict);
         }
+        if (status.Children.Count > 0) grid.Children.Add(status);
         var text = new StackPanel();
         Grid.SetColumn(text, 1);
         var title = Ui.T(p.Title, 13.5, closed ? Ui.Sub : Ui.Text, true);
@@ -967,8 +971,10 @@ class MainWindow : Window
         {
             item("Ask Claude to review", () => AskReview(p, "review", "Ask Claude to review"));
             if (p.IsAuthor) item("Ask Claude to fix the comments", () => AskReview(p, "fix", "Ask Claude to fix the comments"));
-            if (p.IsAuthor && p.Conflicts) item("Ask Claude to resolve conflicts", () => AskReview(p, "conflicts", "Ask Claude to resolve conflicts"));
         }
+        // Whenever it has conflicts, even with another Claude session on it: the new one is followed instead.
+        if (!closed && p.IsAuthor && p.Conflicts) item("Ask Claude to resolve conflicts", () => AskReview(p, "conflicts", "Ask Claude to resolve conflicts"));
+        if (!closed && !p.IsAuthor) item("Ask Claude to request changes", () => AskReview(p, "changes", "Ask Claude to request changes"));
         item(hidden ? "Unhide" : "Hide PR", () => SetHidden(p, !hidden));
         menu.Opened += delegate { menuOpen = true; };
         menu.Closed += delegate { menuOpen = false; };
@@ -1058,9 +1064,11 @@ class MainWindow : Window
             + (p.SameRepo ? " is deleted after the merge." : " lives in a fork and is kept.")
             + (dependents.Count == 0 ? "" : "\n" + string.Join(", ", dependents.Select(d => d.Ref())) + (dependents.Count == 1 ? " targets" : " target")
                 + " that branch and will target " + p.Target + ".");
+        Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
+        string board = w == null ? null : w.Board;
+        if (board != null) text += "\n\nThen Claude moves its ticket on the board.";
         if (Dialog.Ask(this, "Merge to target branch", text, "Merge", "Cancel") != 0) return;
         footer.Text = "Merging " + p.Repo + " " + p.Ref() + "…";
-        Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
         var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
         Task.Run(() => Merger.Run(hosts, w, p, dependents)).ContinueWith(t =>
         {
@@ -1073,6 +1081,7 @@ class MainWindow : Window
             footer.Text = t.Result;
             if (t.Result.StartsWith("Merged, but")) Dialog.Ask(this, "Merged", t.Result, "OK");
             if (w != null) Poll(new List<Watch> { w }, null);
+            if (board != null) AskReview(p, "merged", "Move the ticket");
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
@@ -1094,13 +1103,14 @@ class MainWindow : Window
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
-    // job: review, fix (the comments of the user's pull request) or conflicts (resolve them). title: the menu item, for errors.
+    // job: as Review.Job. title: the menu item, for errors.
     void AskReview(Pr p, string job, string title)
     {
         footer.Text = "Starting Claude on " + p.Repo + " " + p.Ref() + "…";
         string effort = settings.ReviewEffort, notes = settings.ReviewNotes;
         bool inLauncher = settings.ReviewInLauncher;
-        Task.Run(() => Reviewer.Start(p, job, effort, notes, inLauncher)).ContinueWith(t =>
+        string board = settings.Watches.Where(w => w.Url == p.Watch).Select(w => w.Board).FirstOrDefault();
+        Task.Run(() => Reviewer.Start(p, job, effort, notes, inLauncher, board)).ContinueWith(t =>
         {
             if (t.IsFaulted)
             {
@@ -1119,7 +1129,8 @@ class MainWindow : Window
     // What a Claude session does to a pull request, before its name: "Claude is reviewing web #7".
     static string Doing(string job)
     {
-        return job == "fix" ? "working on the comments of" : job == "conflicts" ? "resolving the conflicts of" : "reviewing";
+        return job == "fix" ? "working on the comments of" : job == "conflicts" ? "resolving the conflicts of" : job == "changes" ? "requesting changes on"
+            : job == "merged" ? "moving the ticket of" : "reviewing";
     }
 
     void ShowReview(Pr p, Review v)
@@ -1236,7 +1247,7 @@ class MainWindow : Window
 
         list.Children.Add(Ui.Caption("POPUPS"));
         list.Children.Add(Toggle("Windows popups", settings.Popups, v => { settings.Popups = v; Render(); }));
-        list.Children.Add(Toggle("A pull request of mine, or one I review, had no activity for 30 minutes", settings.NotifyStale, v => settings.NotifyStale = v, settings.Popups, 1));
+        list.Children.Add(Toggle("A pull request waiting for me had no activity for 30 minutes (mine when it is my turn, one I review while my review is awaited)", settings.NotifyStale, v => settings.NotifyStale = v, settings.Popups, 1));
         list.Children.Add(Toggle("Someone commented, approved or requested changes on my pull request", settings.NotifyReviews, v => settings.NotifyReviews = v, settings.Popups, 1));
         list.Children.Add(Toggle("The author replied to my review", settings.NotifyReplies, v => settings.NotifyReplies = v, settings.Popups, 1));
         list.Children.Add(Toggle("Someone else's pull request has no reviewer after 1 hour, 4 hours, 1 day", settings.NotifyUnassigned, v => settings.NotifyUnassigned = v, settings.Popups, 1));
@@ -1252,7 +1263,9 @@ class MainWindow : Window
         list.Children.Add(Ui.Para("Right-click a pull request > Ask Claude to review opens a Claude Code session that reviews it and reports there; "
             + "it posts nothing unless you ask it to. On yours, Ask Claude to fix the comments opens one that works through its review "
             + "comments in your clone, and Ask Claude to resolve conflicts (when it has some) merges its target branch in; they push and "
-            + "reply only when you ask.", Ui.Dim, 11.5));
+            + "reply only when you ask. On others', Ask Claude to request changes submits your change request once you agree on its text. "
+            + "When a repository has a board (its Board… button above), each session also moves the pull request's ticket there, and merging "
+            + "starts one that does.", Ui.Dim, 11.5));
         var effort = new WrapPanel { Margin = new Thickness(2, 6, 2, 4) };
         var effortLabel = Ui.T("Effort", 13, Ui.Text);
         effortLabel.Margin = new Thickness(0, 0, 10, 0);
@@ -1367,11 +1380,24 @@ class MainWindow : Window
         line.TextWrapping = TextWrapping.Wrap;
         line.Margin = new Thickness(0, 3, 0, 0);
         text.Children.Add(line);
+        if (w.Board != null)
+        {
+            var board = Ui.T("Board: " + w.Board, 11.5, Ui.Sub);
+            board.TextTrimming = TextTrimming.CharacterEllipsis;
+            board.ToolTip = w.Board;
+            board.Margin = new Thickness(0, 2, 0, 0);
+            text.Children.Add(board);
+        }
         grid.Children.Add(text);
-        var access = new Button { Content = "Access…", Padding = new Thickness(10, 3, 10, 3), FontSize = 12, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(6, 0, 2, 0), ToolTip = "Token, CLI sign-in or Claude" };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(6, 0, 2, 0) };
+        var boardButton = new Button { Content = "Board…", Padding = new Thickness(10, 3, 10, 3), FontSize = 12, Margin = new Thickness(0, 0, 4, 0), ToolTip = "The Jira, Trello… board its tickets move on" };
+        boardButton.Click += delegate { ShowBoard(w); };
+        buttons.Children.Add(boardButton);
+        var access = new Button { Content = "Access…", Padding = new Thickness(10, 3, 10, 3), FontSize = 12, ToolTip = "Token, CLI sign-in or Claude" };
         access.Click += delegate { ShowAccess(w, note); };
-        Grid.SetColumn(access, 2);
-        grid.Children.Add(access);
+        buttons.Children.Add(access);
+        Grid.SetColumn(buttons, 2);
+        grid.Children.Add(buttons);
         var remove = IconButton("", "Stop watching", delegate
         {
             settings.Watches.Remove(w);
@@ -1405,6 +1431,32 @@ class MainWindow : Window
         Render();
         Poll(new List<Watch> { watch }, () => AskAccessIfNeeded(watch));
         return null;
+    }
+
+    // The board where the repository's tickets move: Claude sessions on its pull requests move them, Claude finding out how.
+    void ShowBoard(Watch w)
+    {
+        var content = new StackPanel();
+        content.Children.Add(Ui.Para("The Jira, Trello or other board where this repository's tickets move. The Claude sessions PR Watch starts "
+            + "then move a pull request's ticket too: back to work when you request changes, back to review when the fixes are pushed, on after "
+            + "the merge. Claude works out the board's columns, transitions and rules itself, through its connector, its API or the browser.", Ui.Sub, 12.5));
+        var box = new TextBox { Text = w.Board ?? "", Margin = new Thickness(0, 10, 0, 0) };
+        content.Children.Add(box);
+        content.Children.Add(Ui.Para("For example https://yourteam.atlassian.net/jira/software/projects/KEY/boards/1. Empty: no board.", Ui.Dim, 11.5));
+        var dialog = new Dialog(this, "Board of " + Repo.Parse(w.Url).Slug, content, "Save", "Cancel");
+        // A web address only: it goes into Claude's first message as the board to open.
+        Uri uri;
+        box.TextChanged += delegate
+        {
+            string t = box.Text.Trim();
+            dialog.Buttons[0].IsEnabled = t.Length == 0 || Uri.TryCreate(t, UriKind.Absolute, out uri) && (uri.Scheme == "https" || uri.Scheme == "http");
+        };
+        box.Loaded += delegate { box.Focus(); box.CaretIndex = box.Text.Length; };
+        dialog.ShowDialog();
+        if (dialog.Choice != 0) return;
+        w.Board = box.Text.Trim().Length == 0 ? null : box.Text.Trim();
+        App.SaveSettings(settings);
+        Render();
     }
 
     void AskAccessIfNeeded(Watch w)
