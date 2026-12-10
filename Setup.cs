@@ -1,6 +1,7 @@
 // PR Watch installer and uninstaller, per user (no admin rights unless the folder needs them). build.ps1 embeds PRWatch.exe.
 // PRWatchSetup.exe shows a standard wizard: install folder, desktop shortcut, start at sign-in, optional GitHub/GitLab CLIs.
-// The copy it leaves as Uninstall.exe removes PR Watch with "/uninstall". "/quiet" takes the defaults and asks nothing.
+// The copy it leaves as Uninstall.exe removes PR Watch with "/uninstall". "/quiet" takes the defaults (on an upgrade, the choices
+// made last time) and asks nothing.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -35,7 +36,7 @@ static class Setup
         try
         {
             if (args.Contains("/uninstall")) Uninstall(quiet);
-            else if (quiet) Install(InstalledDir() ?? DefaultDir, true, true, null);
+            else if (quiet) Install(InstalledDir() ?? DefaultDir, WantsDesktop(), WantsStartup(), null);
             else Application.Run(new Wizard());
             return 0;
         }
@@ -51,6 +52,14 @@ static class Setup
     {
         using (RegistryKey key = Registry.CurrentUser.OpenSubKey(UninstallKey))
             return key == null ? null : key.GetValue("InstallLocation") as string;
+    }
+
+    // On an upgrade, the choices made last time (or since, in PR Watch's settings); else yes.
+    public static bool WantsDesktop() { return InstalledDir() == null || File.Exists(DesktopLink); }
+    public static bool WantsStartup()
+    {
+        using (RegistryKey run = Registry.CurrentUser.OpenSubKey(RunKey))
+            return InstalledDir() == null || (run != null && run.GetValue("PRWatch") != null);
     }
 
     // name.exe on the PATH as the registry has it now.
@@ -241,8 +250,8 @@ class Wizard : Form
 
         // 2 Options
         var options = Page();
-        desktop = new CheckBox { Text = "Create a desktop shortcut", Checked = true, Location = new Point(24, 18), AutoSize = true };
-        startup = new CheckBox { Text = "Start PR Watch when I sign in to Windows", Checked = true, Location = new Point(24, 44), AutoSize = true };
+        desktop = new CheckBox { Text = "Create a desktop shortcut", Checked = Setup.WantsDesktop(), Location = new Point(24, 18), AutoSize = true };
+        startup = new CheckBox { Text = "Start PR Watch when I sign in to Windows", Checked = Setup.WantsStartup(), Location = new Point(24, 44), AutoSize = true };
         var tools = new GroupBox { Text = "Command-line tools (optional)", Location = new Point(24, 82), Size = new Size(550, 128) };
         gh = Tool("gh", "GitHub CLI (gh): PR Watch uses your GitHub sign-in, no token to paste", 26);
         glab = Tool("glab", "GitLab CLI (glab): PR Watch uses your GitLab sign-in, no token to paste", 52);
