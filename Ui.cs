@@ -1041,16 +1041,36 @@ class MainWindow : Window
     // Authors' pictures by URL, each downloaded once; null: it did not load, the name stands in.
     static readonly Dictionary<string, BitmapImage> avatars = new Dictionary<string, BitmapImage>();
 
-    // The author's picture, or their name when they have none or it does not load.
+    // The author's picture, or their name; on the user's own pull requests, its reviewers instead: they know who wrote it.
     static UIElement Author(Pr p)
     {
-        string name = p.AuthorName ?? p.Author ?? "?";
-        var box = new Border { ToolTip = "By " + name, Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Center };
-        Action asName = () => box.Child = new TextBlock { Text = name, FontSize = 11.5, Foreground = Ui.Sub, MaxWidth = 140, TextTrimming = TextTrimming.CharacterEllipsis };
+        if (!p.IsAuthor)
+        {
+            string name = p.AuthorName ?? p.Author ?? "?";
+            return Face(name, p.Avatar, "By " + name, null);
+        }
+        if (p.Reviewers.Count == 0) return Ui.T("No reviewer yet", 11.5, Ui.Dim);
+        var faces = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        foreach (Person r in p.Reviewers)
+        {
+            string name = r.Name ?? r.Who;
+            var face = Face(name, r.Avatar, name + (r.Verdict == "approve" ? " approved" : r.Verdict == "changes" ? " requested changes" : " reviews"),
+                r.Verdict == "approve" ? Ui.Green : r.Verdict == "changes" ? Ui.Red : null);
+            ((FrameworkElement)face).Margin = new Thickness(0, 0, 4, 0);
+            faces.Children.Add(face);
+        }
+        return faces;
+    }
+
+    // A person's picture, or their name when they have none or it does not load. verdict: the ring's (and name's) color, or null.
+    static UIElement Face(string name, string avatar, string tip, Brush verdict)
+    {
+        var box = new Border { ToolTip = tip, Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Center };
+        Action asName = () => box.Child = new TextBlock { Text = name, FontSize = 11.5, Foreground = verdict ?? Ui.Sub, MaxWidth = 140, TextTrimming = TextTrimming.CharacterEllipsis };
         BitmapImage image = null;
         Uri uri;
         // http(s) only: a file or UNC address from the server would make Windows open it, or send the user's credentials to it
-        if (p.Avatar != null && !avatars.TryGetValue(p.Avatar, out image) && Uri.TryCreate(p.Avatar, UriKind.Absolute, out uri)
+        if (avatar != null && !avatars.TryGetValue(avatar, out image) && Uri.TryCreate(avatar, UriKind.Absolute, out uri)
             && (uri.Scheme == "https" || uri.Scheme == "http"))
         {
             image = new BitmapImage();
@@ -1058,13 +1078,13 @@ class MainWindow : Window
             image.UriSource = uri;
             image.DecodePixelWidth = 32;
             image.EndInit();
-            avatars[p.Avatar] = image;
+            avatars[avatar] = image;
         }
         if (image == null) { asName(); return box; }
-        EventHandler<ExceptionEventArgs> failed = delegate { avatars[p.Avatar] = null; asName(); };
+        EventHandler<ExceptionEventArgs> failed = delegate { avatars[avatar] = null; asName(); };
         image.DownloadFailed += failed;
         image.DecodeFailed += failed;
-        box.Child = new Ellipse { Width = 16, Height = 16, Fill = new ImageBrush(image), Stroke = Ui.Edge, StrokeThickness = 1 };
+        box.Child = new Ellipse { Width = 16, Height = 16, Fill = new ImageBrush(image), Stroke = verdict ?? Ui.Edge, StrokeThickness = verdict == null ? 1 : 1.5 };
         return box;
     }
 
@@ -1716,12 +1736,17 @@ static class Demo
         };
         Pr a = pr(0, 482, "Cache shader variants per material", "feature/shader-cache", "main", 26.4);
         a.Approved = a.Mergeable = true; a.Ci = "success"; a.HasReviewers = true;
+        a.Saw("dana", "Dana", null, "approve");
+        a.Saw("sam", "Sam", null, "approve");
         Pr b = pr(1, 97, "Retry uploads when the storage times out", "feature/platform/PLAT-212-retry-uploads-when-the-storage-times-out", "develop", 5.2);
         b.Approved = true; b.Ci = "pending"; b.Unresolved = 1; b.HasReviewers = true;
+        b.Saw("dana", "Dana", null, "approve");
         Pr c = pr(2, 1204, "Rework the settings dialog layout", "feature/settings-ui", "develop", 2.6);
         c.HasReviewers = true;
+        c.Saw("sam", "Sam", null);
         Pr d = pr(0, 479, "Bump FFmpeg to 7.1", "chore/ffmpeg-7.1", "main", 50.3);
         d.ChangesRequested = true; d.Unresolved = 3; d.HasReviewers = true;
+        d.Saw("dana", "Dana", null, "changes");
         Pr e = pr(2, 1198, "Stream decoder: drop late frames", "fix/late-frames", "develop", 0.8);
         Pr f = pr(1, 95, "Fix a crash when a device is unplugged", "fix/unplug-crash", "develop", 30.1);
         f.MyApproved = true; f.Unresolved = 2;

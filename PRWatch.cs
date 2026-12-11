@@ -26,6 +26,7 @@ using Microsoft.Win32;
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 class Ev { public string Who, Name, Kind; public DateTime At; } // Kind: comment, approve or changes (requested)
+class Person { public string Who, Name, Avatar, Verdict; } // a reviewer. Verdict: approve, changes (requested), or null
 
 class Pr
 {
@@ -35,6 +36,7 @@ class Pr
     public DateTime Created, Updated, ClosedAt;
     public bool Draft, SameRepo = true, IsAuthor, IsReviewer, HasReviewers, Approved, ChangesRequested, MyApproved, MyChanges, Conflicts, Mergeable;
     public List<Ev> Events = new List<Ev>();
+    public List<Person> Reviewers = new List<Person>(); // requested, assigned, or who reviewed; the author never
     public DateTime NotifiedAt, SeenEventAt, StaleFor; // notification markers, kept across polls and restarts
     public int UnassignedLevel;
 
@@ -42,14 +44,25 @@ class Pr
     public string Group() { return IsAuthor ? "author" : IsReviewer ? "assigned" : HasReviewers ? null : "unassigned"; }
     public string Ref() { return (Kind == "gitlab" ? "!" : "#") + Number.ToString(CultureInfo.InvariantCulture); }
 
-    // Who is who, once the author, the reviewers and the signed-in account are known.
-    public void Place(string me, IEnumerable<string> reviewers)
+    // Someone who reviews it, seen once or more while reading it. verdict: approve, changes, or null to keep what is known.
+    public void Saw(string who, string name, string avatar, string verdict = null)
+    {
+        if (string.IsNullOrEmpty(who)) return;
+        Person r = Reviewers.FirstOrDefault(x => x.Who == who);
+        if (r == null) Reviewers.Add(r = new Person { Who = who });
+        if (r.Name == null && !string.IsNullOrEmpty(name)) r.Name = name;
+        if (r.Avatar == null) r.Avatar = avatar;
+        if (verdict != null) r.Verdict = verdict;
+    }
+
+    // Who is who, once the author, the reviewers (Saw) and the signed-in account are known.
+    public void Place(string me)
     {
         Me = me;
-        var set = new HashSet<string>(reviewers.Where(r => !string.IsNullOrEmpty(r) && r != Author));
+        Reviewers.RemoveAll(r => r.Who == Author);
         IsAuthor = me != null && Author == me;
-        IsReviewer = me != null && set.Contains(me);
-        HasReviewers = set.Count > 0;
+        IsReviewer = me != null && Reviewers.Any(r => r.Who == me);
+        HasReviewers = Reviewers.Count > 0;
     }
 }
 
@@ -368,10 +381,10 @@ class GitHubRepo : Repo
   pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes {
     number title url isDraft createdAt updatedAt headRefName baseRefName isCrossRepository mergeable reviewDecision
     author { login avatarUrl(size: 32) ... on User { name } }
-    assignees(first: 10) { nodes { login } }
-    reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } }
-    latestOpinionatedReviews(first: 20) { nodes { author { login } state } }
-    reviews(last: 30) { nodes { author { login } state submittedAt } }
+    assignees(first: 10) { nodes { login name avatarUrl(size: 32) } }
+    reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login name avatarUrl(size: 32) } } } }
+    latestOpinionatedReviews(first: 20) { nodes { author { login avatarUrl(size: 32) ... on User { name } } state } }
+    reviews(last: 30) { nodes { author { login avatarUrl(size: 32) ... on User { name } } state submittedAt } }
     comments(last: 30) { nodes { author { login } createdAt } }
     reviewThreads(first: 50) { nodes { isResolved comments(first: 20) { nodes { author { login } createdAt } } } }
     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
@@ -411,13 +424,12 @@ class GitHubRepo : Repo
         p.AuthorName = string.IsNullOrEmpty(J.S(n, "author.name")) ? p.Author : J.S(n, "author.name");
         p.Avatar = J.S(n, "author.avatarUrl");
         p.MergeMethod = method;
-        var reviewers = new List<string>();
-        reviewers.AddRange(J.L(n, "assignees.nodes").Select(a => J.S(a, "login")));
-        reviewers.AddRange(J.L(n, "reviewRequests.nodes").Select(r => J.S(r, "requestedReviewer.login")));
+        foreach (object a in J.L(n, "assignees.nodes")) p.Saw(J.S(a, "login"), J.S(a, "name"), J.S(a, "avatarUrl"));
+        foreach (object r in J.L(n, "reviewRequests.nodes")) p.Saw(J.S(r, "requestedReviewer.login"), J.S(r, "requestedReviewer.name"), J.S(r, "requestedReviewer.avatarUrl"));
         foreach (object r in J.L(n, "reviews.nodes"))
         {
             string who = J.S(r, "author.login"), state = J.S(r, "state");
-            reviewers.Add(who);
+            p.Saw(who, J.S(r, "author.name"), J.S(r, "author.avatarUrl"));
             string kind = state == "APPROVED" ? "approve" : state == "CHANGES_REQUESTED" ? "changes" : state == "COMMENTED" ? "comment" : null;
             if (kind != null) p.Events.Add(Event(who, null, kind, J.T(r, "submittedAt")));
         }
@@ -431,7 +443,7 @@ class GitHubRepo : Repo
         foreach (object r in J.L(n, "latestOpinionatedReviews.nodes"))
         {
             string who = J.S(r, "author.login"), state = J.S(r, "state");
-            reviewers.Add(who);
+            p.Saw(who, J.S(r, "author.name"), J.S(r, "author.avatarUrl"), state == "APPROVED" ? "approve" : state == "CHANGES_REQUESTED" ? "changes" : null);
             if (state == "APPROVED") { approved = true; p.MyApproved |= who == me; }
             if (state == "CHANGES_REQUESTED") { changes = true; p.MyChanges |= who == me; }
         }
@@ -443,7 +455,7 @@ class GitHubRepo : Repo
         string mergeable = J.S(n, "mergeable"); // UNKNOWN while GitHub computes it
         p.Conflicts = mergeable == "CONFLICTING";
         p.Mergeable = mergeable == "MERGEABLE" && (p.Ci == "success" || p.Ci == "none") && !p.Draft;
-        p.Place(me, reviewers);
+        p.Place(me);
         return p;
     }
 
@@ -519,18 +531,20 @@ class GitLabRepo : Repo
         p.AuthorName = J.S(m, "author.name");
         p.Avatar = J.S(m, "author.avatar_url");
         p.Conflicts = J.B(m, "has_conflicts");
-        var reviewers = J.L(m, "reviewers").Concat(J.L(m, "assignees")).Select(u => J.S(u, "username")).ToList();
+        foreach (object u in J.L(m, "reviewers").Concat(J.L(m, "assignees"))) p.Saw(J.S(u, "username"), J.S(u, "name"), J.S(u, "avatar_url"));
 
         object approvals = Api.Get(mr + "/approvals"); // "approved" is also true with no approval when none is required
-        var approvers = J.L(approvals, "approved_by").Select(a => J.S(a, "user.username")).ToList();
+        var approvers = J.L(approvals, "approved_by").Select(a => J.At(a, "user")).ToList();
         p.Approved = approvers.Count > 0 && J.I(approvals, "approvals_left") == 0;
-        p.MyApproved = approvers.Contains(me);
-        reviewers.AddRange(approvers); // approving reviews it, listed as reviewer or not
+        p.MyApproved = approvers.Any(a => J.S(a, "username") == me);
+        // approving reviews it, listed as reviewer or not
+        foreach (object a in approvers) p.Saw(J.S(a, "username"), J.S(a, "name"), J.S(a, "avatar_url"), "approve");
         try
         {
             foreach (object r in J.L(Api.Get(mr + "/reviewers"), null))
                 if (J.S(r, "state") == "requested_changes")
                 {
+                    p.Saw(J.S(r, "user.username"), J.S(r, "user.name"), J.S(r, "user.avatar_url"), "changes");
                     p.ChangesRequested = true;
                     p.MyChanges |= J.S(r, "user.username") == me;
                 }
@@ -547,7 +561,7 @@ class GitLabRepo : Repo
                 if (kind != null) p.Events.Add(Event(J.S(n, "author.username"), J.S(n, "author.name"), kind, J.T(n, "created_at")));
             }
         }
-        p.Place(me, reviewers);
+        p.Place(me);
         if (p.IsAuthor && p.Approved && !p.ChangesRequested) // CI and mergeability only matter for the author's approved MRs
         {
             object one = Api.Get(mr);
@@ -627,12 +641,13 @@ class BitbucketRepo : Repo
         p.Author = J.S(b, "author.uuid");
         p.AuthorName = J.S(b, "author.display_name");
         p.Avatar = J.S(b, "author.links.avatar.href");
-        var reviewers = J.L(b, "reviewers").Select(r => J.S(r, "uuid")).ToList();
+        foreach (object r in J.L(b, "reviewers")) p.Saw(J.S(r, "uuid"), J.S(r, "display_name"), J.S(r, "links.avatar.href"));
         foreach (object x in J.L(b, "participants"))
         {
             string who = J.S(x, "user.uuid"), name = J.S(x, "user.display_name"), state = J.S(x, "state");
             // Approving or requesting changes reviews it too: Bitbucket lets anyone do so and lists them as PARTICIPANT only.
-            if (J.S(x, "role") == "REVIEWER" || J.B(x, "approved") || state == "changes_requested") reviewers.Add(who);
+            if (J.S(x, "role") == "REVIEWER" || J.B(x, "approved") || state == "changes_requested")
+                p.Saw(who, name, J.S(x, "user.links.avatar.href"), J.B(x, "approved") ? "approve" : state == "changes_requested" ? "changes" : null);
             DateTime at = J.T(x, "participated_on");
             if (J.B(x, "approved"))
             {
@@ -655,7 +670,7 @@ class BitbucketRepo : Repo
             if (J.At(c, "parent") == null && J.At(c, "resolution") == null) p.Unresolved++;
             p.Events.Add(Event(J.S(c, "user.uuid"), J.S(c, "user.display_name"), "comment", J.T(c, "created_on")));
         }
-        p.Place(me, reviewers);
+        p.Place(me);
         // Conflicts matter on all the author's PRs (Ask Claude to resolve conflicts), CI only on the approved ones. The PR's conflicts
         // redirect to file-conflicts for its commits: one entry per conflicted file. (Diffstat lost its "merge conflict" status.)
         if (p.IsAuthor)
@@ -996,7 +1011,8 @@ static class Claude
             p.Unresolved = J.I(x, "unresolved");
             p.Mergeable = !p.Conflicts && (p.Ci == "success" || p.Ci == "none") && !p.Draft;
             foreach (object e in J.L(x, "events")) p.Events.Add(new Ev { Who = J.S(e, "who"), Name = J.S(e, "who"), Kind = J.S(e, "kind"), At = J.T(e, "at") });
-            p.Place(me, J.L(x, "reviewers").Select(v => v as string));
+            foreach (object v in J.L(x, "reviewers")) p.Saw(v as string, null, null);
+            p.Place(me);
             list.Add(p);
         }
         foreach (object c in J.L(o, "closed")) closed[J.I(c, "number")] = J.S(c, "state");
@@ -1857,6 +1873,7 @@ static class SelfTest
         check(asBob.Group() == "assigned" && asBob.Unresolved == 1 && asBob.Approved && asBob.Ci == "success" && Look.Icon(asBob) == "pending", "github reviewer view");
         check(asAlice.Group() == "author" && Look.Icon(asAlice) == "ready" && asAlice.Ref() == "#7", "github author view");
         check(asAlice.AuthorName == "Alice A" && asAlice.Avatar == "https://x/a", "github author name and avatar");
+        check(string.Join(",", asAlice.Reviewers.Select(v => v.Who + ":" + v.Verdict)) == "bob:,carol:approve", "github reviewers and their verdicts");
 
         var s = new Settings();
         DateTime t0 = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
