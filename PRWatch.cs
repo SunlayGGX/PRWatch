@@ -630,7 +630,8 @@ class BitbucketRepo : Repo
         foreach (object c in Pages(pr + "/comments?pagelen=100"))
         {
             if (J.B(c, "deleted") || J.B(c, "pending")) continue; // pending: a draft comment not posted yet
-            if (J.At(c, "inline") != null && J.At(c, "parent") == null && J.At(c, "resolution") == null) p.Unresolved++;
+            // Each top-level comment opens a thread Bitbucket can resolve, the general ones too, not only those on code.
+            if (J.At(c, "parent") == null && J.At(c, "resolution") == null) p.Unresolved++;
             p.Events.Add(Event(J.S(c, "user.uuid"), J.S(c, "user.display_name"), "comment", J.T(c, "created_on")));
         }
         p.Place(me, reviewers);
