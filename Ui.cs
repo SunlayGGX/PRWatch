@@ -949,13 +949,25 @@ class MainWindow : Window
         var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top };
         Grid.SetColumn(right, 2);
         grid.Children.Add(right);
+        // A chain on hover, as in Jira: copies the link, a check mark says so. Hidden, not collapsed: the title keeps its width.
+        Button link = null;
+        link = IconButton("", "Copy link", delegate
+        {
+            if (!CopyLink(p)) return;
+            link.Content = "";
+            var back = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
+            back.Tick += delegate { back.Stop(); link.Content = ""; };
+            back.Start();
+        });
+        link.Visibility = Visibility.Hidden;
+        right.Children.Add(link);
         Review review;
         if (!state.Reviews.TryGetValue(p.Key, out review)) review = null;
         if (review != null) right.Children.Add(AgentIcon(p, review));
         if (closed) right.Children.Add(IconButton("", "Remove", delegate { state.Closed.Remove(p); App.SaveState(state); Render(); }));
         card.Child = grid;
-        card.MouseEnter += delegate { card.Background = Ui.CardHover; };
-        card.MouseLeave += delegate { card.Background = Ui.Card; };
+        card.MouseEnter += delegate { card.Background = Ui.CardHover; link.Visibility = Visibility.Visible; };
+        card.MouseLeave += delegate { card.Background = Ui.Card; link.Visibility = Visibility.Hidden; };
         card.MouseLeftButtonUp += delegate { OpenPr(p); };
         var menu = new ContextMenu();
         Action<string, Action> item = (header, act) =>
@@ -975,11 +987,18 @@ class MainWindow : Window
         // Whenever it has conflicts, even with another Claude session on it: the new one is followed instead.
         if (!closed && p.IsAuthor && p.Conflicts) item("Ask Claude to resolve conflicts", () => AskReview(p, "conflicts", "Ask Claude to resolve conflicts"));
         if (!closed && !p.IsAuthor) item("Ask Claude to request changes", () => AskReview(p, "changes", "Ask Claude to request changes"));
+        item("Copy link", () => CopyLink(p));
         item(hidden ? "Unhide" : "Hide PR", () => SetHidden(p, !hidden));
         menu.Opened += delegate { menuOpen = true; };
         menu.Closed += delegate { menuOpen = false; };
         card.ContextMenu = menu;
         return card;
+    }
+
+    static bool CopyLink(Pr p)
+    {
+        try { Clipboard.SetText(p.Url); return true; }
+        catch (System.Runtime.InteropServices.ExternalException) { return false; } // another app holds the clipboard
     }
 
     // Authors' pictures by URL, each downloaded once; null: it did not load, the name stands in.

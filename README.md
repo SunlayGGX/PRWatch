@@ -45,6 +45,7 @@ which one needs you.
   moves it on after the merge (review to Testing, say). Claude moves it, not PR Watch: it learns the board's columns, transitions
   and rules first, through its MCP connector or API, else in the browser, and asks you when it can't tell. Without a board,
   nothing changes.
+- **Right-click > Copy link**, or the chain button that shows when you point at a pull request, copies its link.
 - **Right-click > Hide PR** moves a pull request to a *Hidden* subgroup at the bottom of its group, folded until you click it.
   **Right-click > Unhide** brings it back. Hidden pull requests are remembered across restarts.
 
