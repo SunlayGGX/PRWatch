@@ -160,7 +160,7 @@ the defaults). A release is tagged `v<version>` and carries `PRWatchSetup.exe` a
 Other switches: `PRWatch.exe /poll <url>` prints what one repository reads as (output redirected), `PRWatch.exe /demo <folder>`
 draws the panel with sample data to `panel.png` and `settings.png`.
 
-## Limits (0.1.0)
+## Limits (0.2.0)
 
 - Bitbucket Server / Data Center is not read through its API (Claude can read it).
 - First 50 open pull requests per GitHub repository, 100 per GitLab project.
