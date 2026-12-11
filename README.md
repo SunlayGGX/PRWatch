@@ -17,8 +17,17 @@ which one needs you.
   Opera, Firefox), or a new tab opens.
 - **Right-click > Assign to me** (pull requests nobody reviews yet) adds you as a reviewer; where GitHub refuses a self-requested
   review, it assigns you instead. Through the API with your login, else Claude does it.
+- **Right-click > Approve or request changes…** (pull requests you did not write) opens a dialog that names the pull request, with
+  *Approve* (greyed once you approved), *Request changes* and a *With Claude* checkbox, so no single misclick does either:
+  - **With Claude**: the same kind of session as reviews. To approve, it checks your comments were addressed, writes a short note
+    and submits the approval once you agree. To request changes, it sums up your open comments (or asks you what to request when
+    you left none) and submits the review once you agree on its text.
+  - **Directly**: done at once through the API with your login, with no text (on GitHub, which wants one: *Changes requested: see
+    my review comments.*). Else, and always for requesting changes on GitLab, which has no API call for it, Claude does it.
+  Settings > Reviews > *Menu* puts them in the menu instead: **Approve** and **Request changes** are submenus, each *With Claude*
+  or *Directly*.
 - **Right-click > Ask Claude to review** opens an interactive Claude Code session that reviews the pull request and reports there.
-  It is told to post, approve or change nothing unless you ask it to in that session. Settings > Claude reviews:
+  It is told to post, approve or change nothing unless you ask it to in that session. Settings > Reviews:
   - *Effort* (low to max, default high), passed as `--effort` to that session only: other Claude sessions keep theirs.
   - *What Claude should focus on*: text added to every review request.
   - *Open it in Claude Launcher*: when Claude Launcher runs and one of its projects is a clone of the repository (matched by git
@@ -35,14 +44,11 @@ which one needs you.
   whose first message is `Resolve conflicts blocking PR <url>`: it checks out the branch in your clone (asking first if the clone
   has uncommitted changes), merges the target branch in (asking first if the repository rebases instead), resolves each conflict
   keeping what both sides meant, runs the tests, commits the merge and reports per file. It pushes only when you ask.
-- **Right-click > Ask Claude to request changes** (pull requests you did not write) opens the same kind of session, which reads
-  your review comments, drafts a review that requests changes from them (or asks you what to request when you left none), and
-  submits it once you agree on its text.
 - **Boards**: give a repository the Jira, Trello or other board its tickets move on (Settings > its **Board…** button). Every
   Claude session above is then also told to find the pull request's ticket there (from the branch name, title or description)
-  and move it: back to work in progress when you request changes or have Claude request them, back to review when the fixes are
-  pushed, on past review when you approve; resolving conflicts leaves it. **Merge to target branch** then starts a session that
-  moves it on after the merge (review to Testing, say). Claude moves it, not PR Watch: it learns the board's columns, transitions
+  and move it: back to work in progress when you request changes, back to review when the fixes are pushed, on past review when
+  you approve; resolving conflicts leaves it. Approving or requesting changes *directly*, and **Merge to target branch**, then
+  start a session that only moves it (after a merge: review to Testing, say). Claude moves it, not PR Watch: it learns the board's columns, transitions
   and rules first, through its MCP connector or API, else in the browser, and asks you when it can't tell. Without a board,
   nothing changes.
 - **Right-click > Copy link**, or the chain button that shows when you point at a pull request, copies its link.

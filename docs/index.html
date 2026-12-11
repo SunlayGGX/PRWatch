@@ -180,14 +180,14 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
 </div></section>
 
 <section id="review"><div class="wrap">
-  <h2>Right-click: assign, review, fix, request changes, copy link, hide</h2>
+  <h2>Right-click: assign, approve, review, fix, request changes, copy link, hide</h2>
   <div class="grid">
     <div class="card"><h3>Assign to me</h3><p>On a pull request nobody reviews yet: PR Watch adds you as a reviewer (as assignee where GitHub will not let you request your own review), and it moves to <i>Assigned</i>.</p></div>
+    <div class="card"><h3>Approve or request changes</h3><p>On someone else's pull request: a dialog names it, so no single misclick approves or requests anything. Tick <i>With Claude</i> and a Claude Code session writes the review's text from your comments (checking they were addressed before it approves) and submits it once you agree; leave it unticked and PR Watch does it at once through the site's API, with no text. Prefer the menu? Settings &gt; Reviews &gt; <i>Menu</i> makes them submenus.</p></div>
     <div class="card"><h3>Ask Claude to review</h3><p>Opens a Claude Code session that reviews the pull request and reports to you there; it posts nothing unless you ask it to. Pick its effort and what it should focus on in Settings; the effort applies to that session only.
       When Claude Launcher runs and one of its projects is a clone of the repository, the session opens as a tab of that project's window and reads the change in the clone.</p></div>
     <div class="card"><h3>Ask Claude to fix the comments</h3><p>On a pull request you wrote: a Claude Code session checks out its branch in your clone, investigates each open review comment, fixes what needs fixing, runs the tests and tells you what it did for each one. It commits, pushes and replies only when you ask it to.</p></div>
     <div class="card"><h3>Ask Claude to resolve conflicts</h3><p>On a pull request you wrote that has conflicts: a Claude Code session merges its target branch into it in your clone, resolves each conflict keeping what both sides meant, runs the tests and commits the merge. It pushes only when you ask it to.</p></div>
-    <div class="card"><h3>Ask Claude to request changes</h3><p>On someone else's pull request: a Claude Code session drafts a review requesting changes from your review comments (or asks you what to request) and submits it once you agree on the text.</p></div>
     <div class="card"><h3>Your board moves too</h3><p>Give a repository its Jira, Trello or other board (Settings, <i>Board…</i>) and every Claude session also moves the pull request's ticket: back to work when changes are requested, back to review once fixes are pushed, on to Testing after the merge. Claude learns the board's transitions and rules first, through its connector, its API or the browser.</p></div>
     <div class="card"><h3>Its progress</h3><p>A spinning icon on the row while Claude works (yellow when it waits for you), a green check once its review is done. Click it, or <i>See agent report</i>, to bring its window forward. It goes when you close that session.</p></div>
     <div class="card"><h3>Copy link</h3><p>Copies the pull request's link. Or point at the pull request and click the chain button on its right, as in Jira: a check mark says it is copied.</p></div>

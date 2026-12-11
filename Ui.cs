@@ -148,6 +148,23 @@ static class Ui
         return panel;
     }
 
+    // A small (i) that explains on hover, in place of a paragraph; screen readers get the text as its help.
+    public static TextBlock Info(string tip)
+    {
+        var i = Glyph("\uE946", 12, Dim);
+        i.Margin = new Thickness(6, 0, 0, 0);
+        i.Background = Brushes.Transparent;
+        i.Cursor = Cursors.Help;
+        i.ToolTip = Tip(tip);
+        ToolTipService.SetInitialShowDelay(i, 150);
+        ToolTipService.SetShowDuration(i, 60000);
+        System.Windows.Automation.AutomationProperties.SetHelpText(i, tip);
+        return i;
+    }
+
+    // A tooltip that wraps: a long string alone would run off the screen.
+    public static TextBlock Tip(string tip) { return new TextBlock { Text = tip, TextWrapping = TextWrapping.Wrap, MaxWidth = 320 }; }
+
     public static TextBlock Caption(string text)
     {
         var t = T(Spaced(text), 11, Sub, true);
@@ -978,6 +995,27 @@ class MainWindow : Window
         };
         if (icon == "ready" && !closed) item("Merge to target branch", () => Merge(p));
         if (!closed && p.Group() == "unassigned") item("Assign to me", () => Assign(p));
+        if (!closed && !p.IsAuthor)
+        {
+            if (settings.ReviewActions == "menu")
+            {
+                // Each a submenu: a second, deliberate click picks how.
+                Action<string, string, string> verdict = (header, job, claude) =>
+                {
+                    var m = new MenuItem { Header = header };
+                    var with = new MenuItem { Header = "With Claude: " + claude };
+                    with.Click += delegate { Verdict(p, job, true); };
+                    var direct = new MenuItem { Header = "Directly: now, " + (job == "approve" ? "no note" : "no summary") };
+                    direct.Click += delegate { Verdict(p, job, false); };
+                    m.Items.Add(with);
+                    m.Items.Add(direct);
+                    menu.Items.Add(m);
+                };
+                if (!p.MyApproved) verdict("Approve", "approve", "checks your comments were addressed, writes a note, waits for your go");
+                verdict("Request changes", "changes", "sums up your open comments, waits for your go");
+            }
+            else item("Approve or request changes…", () => VerdictDialog(p));
+        }
         if (review != null) item("See agent report", () => ShowReview(p, review));
         else if (!closed)
         {
@@ -986,7 +1024,6 @@ class MainWindow : Window
         }
         // Whenever it has conflicts, even with another Claude session on it: the new one is followed instead.
         if (!closed && p.IsAuthor && p.Conflicts) item("Ask Claude to resolve conflicts", () => AskReview(p, "conflicts", "Ask Claude to resolve conflicts"));
-        if (!closed && !p.IsAuthor) item("Ask Claude to request changes", () => AskReview(p, "changes", "Ask Claude to request changes"));
         item("Copy link", () => CopyLink(p));
         item(hidden ? "Unhide" : "Hide PR", () => SetHidden(p, !hidden));
         menu.Opened += delegate { menuOpen = true; };
@@ -1122,6 +1159,54 @@ class MainWindow : Window
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
+    // Approve or request changes, in a dialog that names the pull request: no single misclick in the menu does either.
+    void VerdictDialog(Pr p)
+    {
+        var content = new StackPanel();
+        content.Children.Add(Ui.Para("“" + p.Title + "” (" + p.Repo + " " + p.Ref() + ")"));
+        var claude = new CheckBox { Style = (Style)FindResource("Toggle"), Margin = new Thickness(0, 8, 0, 0),
+            Content = Label("With Claude", "A Claude session reads your comments and writes the review's text (to approve, it checks your comments "
+                + "were addressed first), then submits it once you agree. Without: done now, with no text.") };
+        content.Children.Add(claude);
+        var d = new Dialog(this, "Approve or request changes", content, "Approve", "Request changes", "Cancel");
+        if (p.MyApproved)
+        {
+            d.Buttons[0].IsEnabled = false;
+            d.Buttons[0].ToolTip = "You already approved it.";
+        }
+        d.ShowDialog();
+        if (d.Choice == 0 || d.Choice == 1) Verdict(p, d.Choice == 0 ? "approve" : "changes", claude.IsChecked == true);
+    }
+
+    // job: approve or changes. With Claude: a session that writes the text and waits for the user's go. Directly: through the API (Claude
+    // when it may not), then a session that moves the ticket when the repository has a board.
+    void Verdict(Pr p, string job, bool claude)
+    {
+        bool approve = job == "approve";
+        if (claude)
+        {
+            AskReview(p, job, approve ? "Approve with Claude" : "Request changes with Claude");
+            return;
+        }
+        Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
+        string board = w == null ? null : w.Board;
+        footer.Text = (approve ? "Approving " : "Requesting changes on ") + p.Repo + " " + p.Ref() + "…";
+        var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
+        Task.Run(() => approve ? Merger.Approve(hosts, w, p) : Merger.RequestChanges(hosts, w, p)).ContinueWith(t =>
+        {
+            if (t.IsFaulted)
+            {
+                Dialog.Ask(this, approve ? "Approve" : "Request changes", (approve ? p.Repo + " " + p.Ref() + " was not approved: "
+                    : "Changes were not requested on " + p.Repo + " " + p.Ref() + ": ") + t.Exception.InnerException.Message, "OK");
+                UpdateFooter();
+                return;
+            }
+            footer.Text = t.Result;
+            if (w != null) Poll(new List<Watch> { w }, null);
+            if (board != null) AskReview(p, approve ? "approved" : "requested", "Move the ticket");
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
     // job: as Review.Job. title: the menu item, for errors.
     void AskReview(Pr p, string job, string title)
     {
@@ -1149,7 +1234,7 @@ class MainWindow : Window
     static string Doing(string job)
     {
         return job == "fix" ? "working on the comments of" : job == "conflicts" ? "resolving the conflicts of" : job == "changes" ? "requesting changes on"
-            : job == "merged" ? "moving the ticket of" : "reviewing";
+            : job == "approve" ? "approving" : Reviewer.Moves(job) ? "moving the ticket of" : "reviewing";
     }
 
     void ShowReview(Pr p, Review v)
@@ -1223,7 +1308,8 @@ class MainWindow : Window
 
     void BuildSettings()
     {
-        list.Children.Add(Ui.Caption("REPOSITORIES"));
+        Head("REPOSITORIES", "GitHub, GitLab (gitlab.com or your own) or Bitbucket Cloud. PR Watch reads them through their API with the login git "
+            + "already uses, else your gh / glab sign-in, else a token you give; when none works, Claude can read them instead.");
         foreach (Watch w in settings.Watches) list.Children.Add(WatchRow(w));
         var add = new Grid { Margin = new Thickness(0, 4, 0, 0) };
         add.ColumnDefinitions.Add(new ColumnDefinition());
@@ -1259,103 +1345,154 @@ class MainWindow : Window
         list.Children.Add(add);
         error.Margin = new Thickness(2, 6, 0, 0);
         list.Children.Add(error);
-        var sites = Ui.Para("GitHub, GitLab (gitlab.com or your own) or Bitbucket Cloud. PR Watch reads them through their API with the login git "
-            + "already uses, else your gh / glab sign-in, else a token you give; when none works, Claude can read them instead.", Ui.Dim, 11.5);
-        sites.Margin = new Thickness(2, 8, 0, 8);
-        list.Children.Add(sites);
 
-        list.Children.Add(Ui.Caption("POPUPS"));
-        list.Children.Add(Toggle("Windows popups", settings.Popups, v => { settings.Popups = v; Render(); }));
-        list.Children.Add(Toggle("A pull request waiting for me had no activity for 30 minutes (mine when it is my turn, one I review while my review is awaited)", settings.NotifyStale, v => settings.NotifyStale = v, settings.Popups, 1));
-        list.Children.Add(Toggle("Someone commented, approved or requested changes on my pull request", settings.NotifyReviews, v => settings.NotifyReviews = v, settings.Popups, 1));
-        list.Children.Add(Toggle("The author replied to my review", settings.NotifyReplies, v => settings.NotifyReplies = v, settings.Popups, 1));
-        list.Children.Add(Toggle("Someone else's pull request has no reviewer after 1 hour, 4 hours, 1 day", settings.NotifyUnassigned, v => settings.NotifyUnassigned = v, settings.Popups, 1));
-        list.Children.Add(Ui.Para("At most one popup per pull request every 30 minutes.", Ui.Dim, 11.5));
+        StackPanel popups = Section("POPUPS");
+        popups.Children.Add(Toggle("Windows popups", settings.Popups, v => { settings.Popups = v; Render(); }, tip: "At most one per pull request every 30 minutes."));
+        popups.Children.Add(Toggle("Waiting on me, quiet for 30 minutes", settings.NotifyStale, v => settings.NotifyStale = v, settings.Popups, 1,
+            "Yours when it is your turn, one you review while your review is awaited."));
+        popups.Children.Add(Toggle("Activity on my pull requests", settings.NotifyReviews, v => settings.NotifyReviews = v, settings.Popups, 1,
+            "Someone commented, approved or requested changes."));
+        popups.Children.Add(Toggle("Replies to my reviews", settings.NotifyReplies, v => settings.NotifyReplies = v, settings.Popups, 1));
+        popups.Children.Add(Toggle("Others' pull requests nobody reviews", settings.NotifyUnassigned, v => settings.NotifyUnassigned = v, settings.Popups, 1,
+            "After 1 hour, 4 hours and 1 day without a reviewer."));
 
-        list.Children.Add(Ui.Caption("CHECKS"));
-        list.Children.Add(Toggle("Check automatically", settings.Polling, v => { settings.Polling = v; Render(); }));
-        list.Children.Add(Minutes("Through the API, every", settings.ApiMinutes, v => settings.ApiMinutes = v));
-        list.Children.Add(Minutes("Through Claude, every", settings.ClaudeMinutes, v => settings.ClaudeMinutes = v));
-        list.Children.Add(Ui.Para("Claude checks cost tokens, so they only run while you use this PC.", Ui.Dim, 11.5));
+        StackPanel checks = Section("CHECKS");
+        Grid.SetIsSharedSizeScope(checks, true); // the minute boxes line up
+        checks.Children.Add(Toggle("Check automatically", settings.Polling, v => { settings.Polling = v; Render(); }));
+        checks.Children.Add(Minutes("Through the API, every", settings.ApiMinutes, v => settings.ApiMinutes = v));
+        checks.Children.Add(Minutes("Through Claude, every", settings.ClaudeMinutes, v => settings.ClaudeMinutes = v,
+            "Claude checks cost tokens, so they only run while you use this PC."));
 
-        list.Children.Add(Ui.Caption("CLAUDE REVIEWS"));
-        list.Children.Add(Ui.Para("Right-click a pull request > Ask Claude to review opens a Claude Code session that reviews it and reports there; "
-            + "it posts nothing unless you ask it to. On yours, Ask Claude to fix the comments opens one that works through its review "
-            + "comments in your clone, and Ask Claude to resolve conflicts (when it has some) merges its target branch in; they push and "
-            + "reply only when you ask. On others', Ask Claude to request changes submits your change request once you agree on its text. "
-            + "When a repository has a board (its Board… button above), each session also moves the pull request's ticket there, and merging "
-            + "starts one that does.", Ui.Dim, 11.5));
-        var effort = new WrapPanel { Margin = new Thickness(2, 6, 2, 4) };
-        var effortLabel = Ui.T("Effort", 13, Ui.Text);
-        effortLabel.Margin = new Thickness(0, 0, 10, 0);
-        effortLabel.VerticalAlignment = VerticalAlignment.Center;
-        effort.Children.Add(effortLabel);
-        foreach (string level in Reviewer.Efforts)
-        {
-            string chosen = level;
-            var b = new Button { Content = level, Margin = new Thickness(0, 0, 4, 0), Padding = new Thickness(10, 3, 10, 3) };
-            if (level == settings.ReviewEffort) b.Style = (Style)FindResource("Primary");
-            b.Click += delegate { settings.ReviewEffort = chosen; App.SaveSettings(settings); Render(); };
-            effort.Children.Add(b);
-        }
-        list.Children.Add(effort);
-        list.Children.Add(Ui.Para("For review sessions only: your other Claude sessions keep their own effort.", Ui.Dim, 11.5));
-        var notesLabel = Ui.T("What Claude should focus on (added to every review request)", 13, Ui.Text);
-        notesLabel.Margin = new Thickness(2, 10, 2, 6);
-        list.Children.Add(notesLabel);
+        StackPanel reviews = Section("REVIEWS", "Right-click a pull request to have Claude review it, fix its comments, resolve its conflicts, approve it "
+            + "or request changes. Claude posts, pushes and submits nothing until you agree. With a board (a repository's Board… button), it also "
+            + "moves the ticket.");
+        reviews.Children.Add(Choice("Approve and request changes", new[] { "dialog", "Dialog", "menu", "Menu" }, settings.ReviewActions,
+            v => settings.ReviewActions = v, "Dialog: one menu item asks which, naming the pull request, so no single misclick does either. "
+            + "Menu: Approve and Request changes are submenus, each with Claude or directly."));
+        reviews.Children.Add(Choice("Claude's effort", Reviewer.Efforts.SelectMany(e => new[] { e, e }).ToArray(), settings.ReviewEffort,
+            v => settings.ReviewEffort = v, "For these sessions only: your other Claude sessions keep their own effort."));
+        var notesLabel = Label("What Claude should focus on", "Added to every review request.");
+        notesLabel.Margin = new Thickness(2, 8, 2, 6);
+        reviews.Children.Add(notesLabel);
         // A poll ending re-renders this page: what is being typed survives it.
         bool notesTyping = notesBox != null && notesBox.IsKeyboardFocused;
         int caret = notesBox == null ? 0 : notesBox.CaretIndex;
-        notesBox = new TextBox { Text = settings.ReviewNotes ?? "", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 60, MaxHeight = 160,
+        notesBox = new TextBox { Text = settings.ReviewNotes ?? "", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 52, MaxHeight = 160,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalContentAlignment = VerticalAlignment.Top };
-        notesBox.TextChanged += delegate { settings.ReviewNotes = notesBox.Text; App.SaveSettings(settings); };
+        var notesHint = Ui.T("e.g. thread safety first; we target C++17; flag public API changes", 12.5, Ui.Dim);
+        notesHint.Margin = new Thickness(10, 6, 0, 0);
+        notesHint.VerticalAlignment = VerticalAlignment.Top;
+        notesHint.IsHitTestVisible = false;
+        notesHint.Visibility = notesBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        notesBox.TextChanged += delegate
+        {
+            settings.ReviewNotes = notesBox.Text;
+            App.SaveSettings(settings);
+            notesHint.Visibility = notesBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        };
         if (notesTyping)
         {
             notesBox.CaretIndex = Math.Min(caret, notesBox.Text.Length);
             Dispatcher.BeginInvoke(new Action(() => notesBox.Focus()), DispatcherPriority.Input);
         }
-        list.Children.Add(notesBox);
-        var notesHint = Ui.Para("For example: thread safety and error handling first; we target C++17; flag any change to the public API.", Ui.Dim, 11.5);
-        notesHint.Margin = new Thickness(2, 4, 0, 6);
-        list.Children.Add(notesHint);
-        list.Children.Add(Toggle("Open it in Claude Launcher when Claude Launcher runs and one of its projects is a clone of the repository",
-            settings.ReviewInLauncher, v => settings.ReviewInLauncher = v));
-        list.Children.Add(Ui.Para("The session then opens as a tab of that project's window, and Claude reads the change in that clone. Otherwise "
-            + "it opens in a window of its own, still in that clone when one is known.", Ui.Dim, 11.5));
+        var notes = new Grid { Margin = new Thickness(2, 0, 2, 4) };
+        notes.Children.Add(notesBox);
+        notes.Children.Add(notesHint);
+        reviews.Children.Add(notes);
+        reviews.Children.Add(Toggle("Open in Claude Launcher", settings.ReviewInLauncher, v => settings.ReviewInLauncher = v, tip:
+            "When Claude Launcher runs and one of its projects is a clone of the repository, the session opens as a tab of that project's window "
+            + "and Claude reads the change in that clone. Otherwise it opens in a window of its own, still in that clone when one is known."));
 
-        list.Children.Add(Ui.Caption("GENERAL"));
-        list.Children.Add(Toggle("Always on top", settings.Topmost, v => { settings.Topmost = v; Topmost = v; }));
-        list.Children.Add(Toggle("Start PR Watch when I sign in to Windows", App.StartWithWindows, v => App.StartWithWindows = v));
+        StackPanel general = Section("GENERAL");
+        general.Children.Add(Toggle("Always on top", settings.Topmost, v => { settings.Topmost = v; Topmost = v; }));
+        general.Children.Add(Toggle("Start when I sign in to Windows", App.StartWithWindows, v => App.StartWithWindows = v));
         var update = new Grid { Margin = new Thickness(2, 8, 2, 4) };
         update.ColumnDefinitions.Add(new ColumnDefinition());
         update.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        update.Children.Add(Ui.T("Version " + BuildInfo.Version + (Updater.IsDev ? " (dev build " + BuildInfo.Built + ")" : "") + ". Updates install by themselves.", 12.5, Ui.Sub));
+        update.Children.Add(Label("Version " + BuildInfo.Version + (Updater.IsDev ? " (dev build " + BuildInfo.Built + ")" : ""), "Updates install by themselves."));
         var check = new Button { Content = "Check for update" };
         check.Click += delegate { CheckForUpdate(true); };
         Grid.SetColumn(check, 1);
         update.Children.Add(check);
-        list.Children.Add(update);
-        var folder = new Button { Style = (Style)FindResource("Link"), Content = "Open the data folder (settings.json, state.json)", Margin = new Thickness(2, 6, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
+        general.Children.Add(update);
+        var folder = new Button { Style = (Style)FindResource("Link"), Content = "Open the data folder", ToolTip = "settings.json and state.json",
+            Margin = new Thickness(2, 6, 0, 4), HorizontalAlignment = HorizontalAlignment.Left };
         folder.Click += delegate { Directory.CreateDirectory(App.Home); Process.Start(App.Home); };
-        list.Children.Add(folder);
+        general.Children.Add(folder);
     }
 
-    UIElement Toggle(string label, bool value, Action<bool> set, bool enabled = true, int indent = 0)
+    // A section's caption, with an (i) when it has more to say.
+    void Head(string caption, string tip = null)
+    {
+        var c = Ui.Caption(caption);
+        c.Margin = new Thickness(0);
+        var head = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(2, 22, 0, 8) };
+        head.Children.Add(c);
+        if (tip != null) head.Children.Add(Ui.Info(tip));
+        list.Children.Add(head);
+    }
+
+    // A section: its caption, then a card that holds its settings.
+    StackPanel Section(string caption, string tip = null)
+    {
+        Head(caption, tip);
+        var body = new StackPanel();
+        list.Children.Add(new Border { CornerRadius = new CornerRadius(8), Background = Ui.Card, BorderBrush = Ui.Rule, BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 6, 12, 6), Child = body });
+        return body;
+    }
+
+    // A setting's text, its (i) after it; the whole line shows the tip too.
+    static TextBlock Label(string text, string tip, Brush color = null)
+    {
+        var t = new TextBlock { FontSize = 13, Foreground = color ?? Ui.Text, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+        t.Inlines.Add(new Run(text));
+        if (tip != null)
+        {
+            t.Inlines.Add(new InlineUIContainer(Ui.Info(tip)) { BaselineAlignment = BaselineAlignment.Center });
+            t.ToolTip = Ui.Tip(tip);
+        }
+        return t;
+    }
+
+    // Buttons that pick one value. options: value, then its label, for each.
+    UIElement Choice(string label, string[] options, string current, Action<string> set, string tip = null)
+    {
+        var row = new WrapPanel { Margin = new Thickness(2, 6, 2, 6) };
+        var text = Label(label, tip);
+        text.Margin = new Thickness(0, 0, 10, 0);
+        row.Children.Add(text);
+        for (int i = 0; i < options.Length; i += 2)
+        {
+            string chosen = options[i];
+            var b = new Button { Content = options[i + 1], Margin = new Thickness(0, 2, 4, 2), Padding = new Thickness(10, 3, 10, 3) };
+            if (chosen == current) b.Style = (Style)FindResource("Primary");
+            b.Click += delegate { set(chosen); App.SaveSettings(settings); Render(); };
+            row.Children.Add(b);
+        }
+        return row;
+    }
+
+    UIElement Toggle(string label, bool value, Action<bool> set, bool enabled = true, int indent = 0, string tip = null)
     {
         var c = new CheckBox
         {
             Style = (Style)FindResource("Toggle"), IsChecked = value, IsEnabled = enabled, Margin = new Thickness(2 + indent * 16, 5, 2, 5),
-            Content = new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap, FontSize = 13, Foreground = indent > 0 ? Ui.Sub : Ui.Text }
+            Content = Label(label, tip, indent > 0 ? Ui.Sub : Ui.Text)
         };
         c.Click += delegate { set(c.IsChecked == true); App.SaveSettings(settings); };
         return c;
     }
 
-    UIElement Minutes(string label, int value, Action<int> set)
+    UIElement Minutes(string label, int value, Action<int> set, string tip = null)
     {
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(2, 5, 2, 5) };
-        row.Children.Add(Ui.T(label, 13, Ui.Text));
+        var row = new Grid { Margin = new Thickness(2, 5, 2, 5) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, SharedSizeGroup = "MinutesLabel" });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition());
+        row.Children.Add(Label(label, tip));
         var box = new TextBox { Text = value.ToString(), Width = 52, Margin = new Thickness(10, 0, 8, 0), Padding = new Thickness(6, 3, 6, 3), TextAlignment = TextAlignment.Center };
+        Grid.SetColumn(box, 1);
         box.LostFocus += delegate
         {
             int n;
@@ -1367,7 +1504,9 @@ class MainWindow : Window
         };
         box.KeyDown += (s, e) => { if (e.Key == Key.Enter) Keyboard.ClearFocus(); };
         row.Children.Add(box);
-        row.Children.Add(Ui.T("minutes", 13, Ui.Sub));
+        var unit = Ui.T("minutes", 13, Ui.Sub);
+        Grid.SetColumn(unit, 2);
+        row.Children.Add(unit);
         return row;
     }
 

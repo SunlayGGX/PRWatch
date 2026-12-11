@@ -70,6 +70,8 @@ class Settings
     public List<string> Hidden = new List<string>(); // Pr.Key of pull requests hidden from their group
     public string ReviewEffort = "high", ReviewNotes = ""; // "Ask Claude to review": effort of that session only, and what to focus on
     public bool ReviewInLauncher = true; // open it in Claude Launcher's window for the repository's clone, when Claude Launcher runs
+    // Approve and request changes: "dialog" (one menu item opens a dialog that asks which) or "menu" (a submenu each, with Claude or directly)
+    public string ReviewActions = "dialog";
 }
 
 // Everything needed to pick up where PR Watch stopped: rewritten after every poll and every minute.
@@ -304,6 +306,10 @@ abstract class Repo
     public abstract string Merge(Pr p, List<Pr> dependents);
     // Adds the signed-in account to the PR's reviewers, keeping the others.
     public abstract void AddReviewer(Pr p);
+    // Approves the PR as the signed-in account.
+    public abstract void Approve(Pr p);
+    // Requests changes on the PR as the signed-in account, with no text of its own. False: the site has no API call for it.
+    public virtual bool RequestChanges(Pr p) { return false; } // shortcut: GitLab documents none, Claude does it there
 
     public static Repo Parse(string text)
     {
@@ -471,6 +477,18 @@ class GitHubRepo : Repo
             Api.Send("POST", pr + "/issues/" + p.Number + "/assignees", new Dictionary<string, object> { { "assignees", new[] { me } } });
         }
     }
+
+    public override void Approve(Pr p)
+    {
+        Api.Send("POST", Rest + "/repos/" + Slug + "/pulls/" + p.Number + "/reviews", new Dictionary<string, object> { { "event", "APPROVE" } });
+    }
+
+    public override bool RequestChanges(Pr p)
+    {
+        Api.Send("POST", Rest + "/repos/" + Slug + "/pulls/" + p.Number + "/reviews", new Dictionary<string, object> {
+            { "event", "REQUEST_CHANGES" }, { "body", Claude.ChangesText } }); // GitHub wants a text
+        return true;
+    }
 }
 
 class GitLabRepo : Repo
@@ -567,6 +585,9 @@ class GitLabRepo : Repo
         ids.Add(me);
         Api.Send("PUT", mr, new Dictionary<string, object> { { "reviewer_ids", ids } });
     }
+
+    // 401 when GitLab will not let this account approve (already approved, or a password is required): Claude tries, then says why.
+    public override void Approve(Pr p) { Api.Send("POST", Base + "/merge_requests/" + p.Number + "/approve", null); }
 }
 
 class BitbucketRepo : Repo
@@ -686,6 +707,10 @@ class BitbucketRepo : Repo
             .Select(u => (object)new Dictionary<string, object> { { "uuid", u } }).ToList();
         Api.Send("PUT", pr, new Dictionary<string, object> { { "title", J.S(b, "title") }, { "reviewers", reviewers } }); // Bitbucket wants the title
     }
+
+    public override void Approve(Pr p) { Api.Send("POST", Base + "/pullrequests/" + p.Number + "/approve", null); }
+
+    public override bool RequestChanges(Pr p) { Api.Send("POST", Base + "/pullrequests/" + p.Number + "/request-changes", null); return true; }
 }
 
 // Logins: a token saved in settings for the host, git's saved login, the sign-in of GitHub CLI (gh) or GitLab CLI (glab).
@@ -999,6 +1024,25 @@ static class Claude
         object o = Json(Ask(prompt, 10));
         if (!J.B(o, "ok")) throw new InvalidOperationException(J.S(o, "message") ?? "Claude could not add you as a reviewer.");
     }
+
+    public const string ChangesText = "Changes requested: see my review comments.";
+
+    public static void RequestChanges(Repo r, Pr p)
+    {
+        string prompt = "Request changes on pull/merge request " + p.Ref() + " of " + r.Url + " (" + r.Site + ") as the signed-in account: " + p.Url
+            + ", so it shows changes requested. If the site wants a text, use: " + ChangesText + "\n" + How
+            + "\nChange nothing else: no other comment, no approval. Answer with this JSON only, nothing else: {\"ok\":true,\"message\":\"what you did, or what failed\"}";
+        object o = Json(Ask(prompt, 10));
+        if (!J.B(o, "ok")) throw new InvalidOperationException(J.S(o, "message") ?? "Claude could not request changes.");
+    }
+
+    public static void Approve(Repo r, Pr p)
+    {
+        string prompt = "Approve pull/merge request " + p.Ref() + " of " + r.Url + " (" + r.Site + ") as the signed-in account: " + p.Url + ".\n" + How
+            + "\nChange nothing else: no comment, no other review. Answer with this JSON only, nothing else: {\"ok\":true,\"message\":\"what you did, or what failed\"}";
+        object o = Json(Ask(prompt, 10));
+        if (!J.B(o, "ok")) throw new InvalidOperationException(J.S(o, "message") ?? "Claude could not approve it.");
+    }
 }
 
 class PollResult
@@ -1084,6 +1128,19 @@ static class Merger
             r => { Claude.Assign(r, p); return "Claude made you a reviewer of " + p.Repo + " " + p.Ref() + "."; });
     }
 
+    public static string Approve(Dictionary<string, HostAuth> hosts, Watch w, Pr p)
+    {
+        return Act(hosts, w, p, r => { r.Approve(p); return "You approved " + p.Repo + " " + p.Ref() + "."; },
+            r => { Claude.Approve(r, p); return "Claude approved " + p.Repo + " " + p.Ref() + " for you."; });
+    }
+
+    public static string RequestChanges(Dictionary<string, HostAuth> hosts, Watch w, Pr p)
+    {
+        return Act(hosts, w, p, r => r.RequestChanges(p) ? "You requested changes on " + p.Repo + " " + p.Ref() + "." : null,
+            r => { Claude.RequestChanges(r, p); return "Claude requested changes on " + p.Repo + " " + p.Ref() + " for you."; });
+    }
+
+    // api returns what to tell the user, or null when the site has no API call for it: Claude does it.
     static string Act(Dictionary<string, HostAuth> hosts, Watch w, Pr p, Func<Repo, string> api, Func<Repo, string> claude)
     {
         Repo r = Repo.Parse(p.Watch);
@@ -1092,7 +1149,12 @@ static class Merger
             foreach (var login in Auth.Logins(hosts, r))
             {
                 r.Api = new Api(login.Value);
-                try { return api(r); }
+                try
+                {
+                    string done = api(r);
+                    if (done != null) return done;
+                    break;
+                }
                 catch (ApiException e) { if (!e.NeedsAccess) throw; } // refused, nothing changed: next login, then Claude
             }
         }
@@ -1109,7 +1171,8 @@ class Review
     public string Session, Where; // Session: the Claude Code session id PR Watch gave it
     public DateTime Started;
     public bool Worked; // seen busy: idle after that means its review is done
-    public string Job = "review"; // review, fix (the comments), conflicts (resolve them), changes (request them) or merged (move its ticket)
+    public string Job = "review"; // review, fix (the comments), conflicts (resolve them), changes (request them), approve,
+        // or approved, requested or merged: done by PR Watch, the session only moves its ticket
     [ScriptIgnore] public int Pid, Misses;
     [ScriptIgnore] public string Status; // busy, waiting or idle, as Claude Code reports it; null when not found
 }
@@ -1138,7 +1201,7 @@ static class Reviewer
         // claude.exe itself: through cmd (npm's claude.cmd) the prompt could not hold line breaks.
         string exe = Cli.Find("claude") ?? Cli.Find(@"node_modules\@anthropic-ai\claude-code\bin\claude");
         if (exe == null) throw new InvalidOperationException("Claude Code is not installed: claude.exe is not on the PATH.");
-        string name = Regex.Replace((job == "fix" ? "Fix " : job == "conflicts" ? "Conflicts " : job == "changes" ? "Changes " : job == "merged" ? "Ticket "
+        string name = Regex.Replace((job == "fix" ? "Fix " : job == "conflicts" ? "Conflicts " : job == "changes" ? "Changes " : job == "approve" ? "Approve " : Moves(job) ? "Ticket "
             : "Review ") + p.Repo + " " + p.Ref(), "[^\\w .#!-]", "");
         var args = new List<string> { "--effort", Efforts.Contains(effort) ? effort : "high", "--session-id", id, "-n", name, "--settings", settings,
             FirstMessage(r, p, job, notes, folder != null, board) };
@@ -1166,8 +1229,11 @@ static class Reviewer
     public static string FirstMessage(Repo r, Pr p, string job, string notes, bool clone, string board)
     {
         return (job == "fix" ? FixPrompt(r, p, clone) : job == "conflicts" ? ConflictsPrompt(r, p, clone) : job == "changes" ? ChangesPrompt(r, p)
-            : job == "merged" ? MergedPrompt(r, p) : Prompt(r, p, notes, clone)) + Ticket(p, job, board);
+            : job == "approve" ? ApprovePrompt(r, p) : Moves(job) ? MovedPrompt(r, p, job) : Prompt(r, p, notes, clone)) + Ticket(p, job, board);
     }
+
+    // A job PR Watch did itself, after which the session only moves the ticket.
+    public static bool Moves(string job) { return job == "approved" || job == "requested" || job == "merged"; }
 
     // The session's first message, as the user would type it: the pull request, how to review it, and the focus set in Settings.
     public static string Prompt(Repo r, Pr p, string notes, bool clone)
@@ -1223,10 +1289,20 @@ static class Reviewer
             + "you submit it.\nChange nothing else: no code, no other comment, no approval.";
     }
 
-    // After a merge, a session that only moves the pull request's ticket (Ticket says how).
-    public static string MergedPrompt(Repo r, Pr p)
+    // The first message of a session that approves someone else's pull request once the user's comments were addressed.
+    public static string ApprovePrompt(Repo r, Pr p)
     {
-        return "Move the ticket of pull request " + p.Url + ", merged just now.\n" + About(r, p)
+        return "Approve this pull request: " + p.Url + "\n" + About(r, p)
+            + "Read its discussion and my review comments on " + r.Site + ". " + Claude.How + "\n"
+            + "First check that each comment I left was addressed, by a change or a reply; tell me which were not and ask me whether to approve "
+            + "anyway. Then submit a review from me that approves it, with a short text: what was checked or fixed, in a sentence or two. Show me "
+            + "the text and wait for my go before you submit it.\nChange nothing else: no code, no other comment, no request for changes.";
+    }
+
+    // After a merge, an approval or a change request PR Watch made, a session that only moves the pull request's ticket (Ticket says how).
+    public static string MovedPrompt(Repo r, Pr p, string job)
+    {
+        return "Move the ticket of pull request " + p.Url + ", " + (job == "requested" ? "changes requested" : job) + " just now.\n" + About(r, p)
             + "Change nothing in the repository or on the pull request. Then tell me which ticket you moved, from which column to which.";
     }
 
@@ -1240,7 +1316,8 @@ static class Reviewer
                 + "in progress."
             : job == "fix" ? "Leave it where it is while you work. When I ask you to push the fixes, move it back to the column for review."
             : job == "conflicts" ? "Resolving conflicts does not change its stage: leave it where it is."
-            : job == "changes" ? "Once the changes are requested, move it back from review to the column for work in progress."
+            : job == "changes" || job == "requested" ? "Once the changes are requested, move it back from review to the column for work in progress."
+            : job == "approve" || job == "approved" ? "Once it is approved, move it on to the column that follows review (Ready to merge or Testing, for example)."
             : "It was merged: move it on to the column that follows the merge (from review to Testing, for example).";
         return "\n\nThis repository's tickets are on this board: " + board.Trim() + "\nFind this pull request's ticket there: its key is usually in "
             + "the branch name (" + p.Source + "), the title or the description. " + move + "\nBefore you move it, learn how the board works: its "
@@ -1862,7 +1939,14 @@ static class SelfTest
         check(Reviewer.FirstMessage(web, mineToFix, "conflicts", "", true, null) == conflictsPrompt
             && !Reviewer.FirstMessage(web, mineToFix, "changes", "", true, " ").Contains("board"), "no board, no ticket");
         check(Reviewer.FirstMessage(web, mineToFix, "merged", "", false, "https://trello.com/b/x").Contains("follows the merge")
-            && Reviewer.FirstMessage(web, mineToFix, "review", "", true, board).Contains("approve the pull request, move it on"), "ticket moves by job");
+            && Reviewer.FirstMessage(web, mineToFix, "review", "", true, board).Contains("approve the pull request, move it on")
+            && Reviewer.FirstMessage(web, mineToFix, "approved", "", false, board).StartsWith("Move the ticket of pull request https://github.com/acme/web/pull/7, approved just now.")
+            && Reviewer.FirstMessage(web, mineToFix, "approved", "", false, board).Contains("follows review")
+            && Reviewer.FirstMessage(web, mineToFix, "requested", "", false, board).StartsWith("Move the ticket of pull request https://github.com/acme/web/pull/7, changes requested just now.")
+            && Reviewer.FirstMessage(web, mineToFix, "requested", "", false, board).Contains("back from review"), "ticket moves by job");
+        string approvePrompt = Reviewer.FirstMessage(web, mineToFix, "approve", "", true, board);
+        check(approvePrompt.StartsWith("Approve this pull request: https://github.com/acme/web/pull/7\n") && approvePrompt.Contains("wait for my go")
+            && approvePrompt.Contains("follows review") && !Reviewer.FirstMessage(web, mineToFix, "approve", "", true, null).Contains("board"), "approve prompt");
 
         check(Updater.Newer("1.2.0", "1.1.9+20261202T000000Z") && Updater.Newer("1.1.0+20261203T000000Z", "1.1.0+20261202T000000Z")
             && !Updater.Newer("1.1.0", "1.1.0+20261202T000000Z") && !Updater.Newer(null, "1.0.0"), "update order");
