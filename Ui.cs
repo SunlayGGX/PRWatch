@@ -20,6 +20,8 @@ using System.Windows.Media.Imaging;
 using System.Windows.Shell;
 using System.Windows.Threading;
 using Ellipse = System.Windows.Shapes.Ellipse;
+using PlacementMode = System.Windows.Controls.Primitives.PlacementMode;
+using Popup = System.Windows.Controls.Primitives.Popup;
 using Forms = System.Windows.Forms;
 
 static class Program
@@ -428,10 +430,12 @@ class MainWindow : Window
     readonly List<Watch> queued = new List<Watch>();
     readonly List<Action> queuedDone = new List<Action>();
     bool showSettings, busy, quitting, updating, menuOpen, asking;
-    readonly HashSet<string> showHidden = new HashSet<string>(); // groups whose Hidden subgroup is open
+    readonly HashSet<string> showHidden = new HashSet<string>(); // folded subgroups (Drafts, Hidden) that are open
     readonly DispatcherTimer reviewTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) }; // runs while Claude reviews something
     Pr balloonPr;
     TextBox addBox, notesBox;
+    readonly TextBox searchBox = new TextBox { FontSize = 12.5, Padding = new Thickness(8, 4, 30, 4) };
+    readonly Grid searchBar = new Grid { Margin = new Thickness(14, 10, 14, 0) };
 
     // demo: given data, nothing read, polled, saved or shown (see Demo).
     public MainWindow(bool hidden, Settings demoSettings = null, State demoState = null)
@@ -490,6 +494,24 @@ class MainWindow : Window
         var rule = new Border { Height = 1, Background = Ui.Rule };
         DockPanel.SetDock(rule, Dock.Top);
         dock.Children.Add(rule);
+        var searchHint = Ui.T("Search title, branch, reviewer…", 12.5, Ui.Dim);
+        searchHint.Margin = new Thickness(10, 0, 0, 0);
+        searchHint.IsHitTestVisible = false;
+        searchBox.TextChanged += delegate { searchHint.Visibility = searchBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed; Render(); };
+        searchBox.KeyDown += (s, e) => { if (e.Key == Key.Escape) searchBox.Clear(); };
+        // The rules on an (i), not on the box: a tooltip on the box would cover the results while typing (it shows on focus too).
+        var searchRules = Ui.Info("Finds pull requests by title, branch, repository, number, author or reviewer. Case is ignored.\n\n"
+            + "A space means OR: fix login shows those that contain fix, or login.\n\n"
+            + "A comma means AND: fix,login shows those that contain both. It goes first: fix,login sam is fix and login, or sam.\n\n"
+            + "In \"double\" or 'single' quotes, spaces and commas are kept: \"fix login\" shows only those that contain fix login, as written.\n\n"
+            + "Ctrl+F to search, Esc to clear.");
+        searchRules.Margin = new Thickness(0, 0, 10, 0);
+        searchRules.HorizontalAlignment = HorizontalAlignment.Right;
+        searchBar.Children.Add(searchBox);
+        searchBar.Children.Add(searchHint);
+        searchBar.Children.Add(searchRules);
+        DockPanel.SetDock(searchBar, Dock.Top);
+        dock.Children.Add(searchBar);
 
         var bottom = new Grid { Height = 32, Margin = new Thickness(16, 0, 16, 0) };
         bottom.ColumnDefinitions.Add(new ColumnDefinition());
@@ -504,7 +526,11 @@ class MainWindow : Window
         refreshNow.Click += delegate { Poll(settings.Watches.ToList(), null); };
         Grid.SetColumn(refreshNow, 1);
         bottom.Children.Add(refreshNow);
-        PreviewKeyDown += (s, e) => { if (e.Key == Key.F5) Poll(settings.Watches.ToList(), null); };
+        PreviewKeyDown += (s, e) =>
+        {
+            if (e.Key == Key.F5) Poll(settings.Watches.ToList(), null);
+            if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control && searchBar.IsVisible) { searchBox.Focus(); searchBox.SelectAll(); e.Handled = true; }
+        };
         var version = Ui.T("v" + BuildInfo.Version, 11, Ui.Dim);
         Grid.SetColumn(version, 2);
         bottom.Children.Add(version);
@@ -799,13 +825,15 @@ class MainWindow : Window
         gear.ToolTip = showSettings ? "Back to the pull requests" : "Settings";
         list.Children.Clear();
         UpdateFooter();
+        searchBar.Visibility = showSettings || settings.Watches.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         if (showSettings) { BuildSettings(); return; }
         if (settings.Watches.Count == 0) { BuildEmpty(); return; }
-        var open = state.Open.Where(p => p.State == "open").ToList();
+        Func<Pr, bool> found = p => Look.Matches(p, searchBox.Text);
+        var open = state.Open.Where(p => p.State == "open" && found(p)).ToList();
         AddGroup("author", "Author", open.Where(p => p.Group() == "author").OrderBy(p => Array.IndexOf(new[] { "ready", "changes", "approved", "waiting" }, Look.Icon(p))).ThenBy(p => p.Created));
         AddGroup("assigned", "Assigned", open.Where(p => p.Group() == "assigned").OrderBy(p => Look.Icon(p) == "pending" ? 0 : 1).ThenBy(p => p.Created));
         AddGroup("unassigned", "Unassigned", open.Where(p => p.Group() == "unassigned").OrderBy(p => p.Created));
-        AddGroup("closed", "Closed", state.Closed.OrderByDescending(p => p.ClosedAt));
+        AddGroup("closed", "Closed", state.Closed.Where(found).OrderByDescending(p => p.ClosedAt));
     }
 
     void BuildEmpty()
@@ -832,7 +860,8 @@ class MainWindow : Window
     {
         List<Pr> all = items.ToList();
         List<Pr> hidden = all.Where(p => settings.Hidden.Contains(p.Key)).ToList();
-        List<Pr> prs = all.Except(hidden).ToList();
+        List<Pr> drafts = all.Except(hidden).Where(p => p.Draft).ToList(); // a hidden draft stays in Hidden
+        List<Pr> prs = all.Except(hidden).Except(drafts).ToList();
         bool collapsed = settings.Collapsed.Contains(key);
         var head = new Grid { Margin = new Thickness(2, list.Children.Count == 0 ? 8 : 16, 2, 8), Background = Brushes.Transparent, Cursor = Cursors.Hand };
         head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -868,38 +897,46 @@ class MainWindow : Window
         if (collapsed) return;
         if (all.Count == 0)
         {
-            var none = Ui.T(key == "closed" ? "Merged and declined pull requests show here for a day." : "Nothing here.", 12, Ui.Dim);
+            var none = Ui.T(searchBox.Text.Trim().Length > 0 ? "No match." : key == "closed" ? "Merged and declined pull requests show here for a day." : "Nothing here.", 12, Ui.Dim);
             none.Margin = new Thickness(20, 0, 0, 2);
             list.Children.Add(none);
             return;
         }
         foreach (Pr p in prs) list.Children.Add(Row(p));
-        if (hidden.Count == 0) return;
-        bool show = showHidden.Contains(key); // closed at every start
+        Fold(key + " drafts", "Drafts", "Not ready for review yet: no popup about them.", drafts);
+        Fold(key, "Hidden", "Pull requests you hid. Right-click one to unhide it.", hidden);
+    }
+
+    // A folded subgroup at the bottom of a group, closed at every start. open: its key in showHidden.
+    void Fold(string open, string name, string tip, List<Pr> prs)
+    {
+        if (prs.Count == 0) return;
+        bool show = showHidden.Contains(open);
         var sub = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4, 2, 0, 6), Background = Brushes.Transparent,
-            Cursor = Cursors.Hand, ToolTip = "Pull requests you hid. Right-click one to unhide it." };
+            Cursor = Cursors.Hand, ToolTip = tip };
         var arrow = Ui.Glyph(show ? "" : "", 8, Ui.Dim);
         arrow.Margin = new Thickness(0, 0, 8, 0);
         sub.Children.Add(arrow);
-        sub.Children.Add(Ui.T("Hidden", 11.5, Ui.Dim));
-        var hiddenCount = Ui.Pill(hidden.Count.ToString(), Ui.Dim, Ui.PillBack);
-        hiddenCount.CornerRadius = new CornerRadius(9);
-        hiddenCount.Margin = new Thickness(8, 0, 0, 0);
-        sub.Children.Add(hiddenCount);
+        sub.Children.Add(Ui.T(name, 11.5, Ui.Dim));
+        var count = Ui.Pill(prs.Count.ToString(), Ui.Dim, Ui.PillBack);
+        count.CornerRadius = new CornerRadius(9);
+        count.Margin = new Thickness(8, 0, 0, 0);
+        sub.Children.Add(count);
         sub.MouseLeftButtonUp += delegate
         {
-            if (show) showHidden.Remove(key); else showHidden.Add(key);
+            if (show) showHidden.Remove(open); else showHidden.Add(open);
             Render();
         };
         list.Children.Add(sub);
-        if (show) foreach (Pr p in hidden) list.Children.Add(Row(p));
+        if (show) foreach (Pr p in prs) list.Children.Add(Row(p));
     }
 
-    void SetHidden(Pr p, bool hide)
+    // marks: settings.Hidden or settings.Muted.
+    void Mark(List<string> marks, Pr p, bool on)
     {
-        settings.Hidden.Remove(p.Key);
-        if (hide) settings.Hidden.Add(p.Key);
-        settings.Hidden.RemoveAll(k => !state.Open.Concat(state.Closed).Any(x => x.Key == k)); // forget pull requests that are gone
+        marks.Remove(p.Key);
+        if (on) marks.Add(p.Key);
+        marks.RemoveAll(k => !state.Open.Concat(state.Closed).Any(x => x.Key == k)); // forget pull requests that are gone
         App.SaveSettings(settings);
         Render();
     }
@@ -912,7 +949,7 @@ class MainWindow : Window
         var card = new Border
         {
             CornerRadius = new CornerRadius(8), Background = Ui.Card, BorderBrush = Ui.Rule, BorderThickness = new Thickness(1),
-            Padding = new Thickness(12, 9, 8, 9), Margin = new Thickness(hidden ? 20 : 0, 0, 0, 6), Cursor = Cursors.Hand, Opacity = closed ? 0.5 : 1
+            Padding = new Thickness(12, 9, 8, 9), Margin = new Thickness(hidden || p.Draft ? 20 : 0, 0, 0, 6), Cursor = Cursors.Hand, Opacity = closed ? 0.5 : 1
         };
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -958,8 +995,20 @@ class MainWindow : Window
         else
         {
             add(Meta("", Look.Age(now - p.Created), Ui.Sub, "Open for " + Look.Age(now - p.Created)));
-            add(Meta("", p.Unresolved.ToString(), p.Unresolved > 0 ? Ui.Yellow : Ui.Dim, p.Unresolved + " unresolved comment" + (p.Unresolved == 1 ? "" : "s")));
-            if (p.Draft) add(Ui.Pill("Draft", Ui.Sub, Ui.PillBack));
+            var comments = Meta("", p.Unresolved.ToString(), p.Unresolved > 0 ? Ui.Yellow : Ui.Dim,
+                p.Unresolved + " unresolved comment" + (p.Unresolved == 1 ? "" : "s") + (p.Threads.Count > 0 ? ": click to read them" : ""));
+            if (p.Threads.Count > 0)
+            {
+                comments.Cursor = Cursors.Hand;
+                comments.MouseLeftButtonUp += (s, e) => { e.Handled = true; ShowThreads(p, card); }; // handled: the card would open the PR
+            }
+            add(comments);
+            // The review state, whoever reviews: the dot on the left is about what you have to do.
+            add(p.ChangesRequested ? Ui.Pill("Changes requested", Ui.Red, Ui.Hex("#3A1D20"))
+                : p.Approved ? Ui.Pill("Approved", Ui.Green, Ui.Hex("#17321F")) : Ui.Pill("Not reviewed", Ui.Sub, Ui.PillBack));
+            if (p.Draft) add(Ui.Pill("Draft", Ui.White, Ui.Hex("#6E7681"))); // solid, as GitHub's: a draft must stand out
+            if (p.Group() == "unassigned" && !p.Draft && !hidden && settings.Muted.Contains(p.Key))
+                add(Meta("\uE74F", "Muted", Ui.Dim, "No popup about it having no reviewer. Right-click > Unmute notifications."));
         }
         text.Children.Add(meta);
         grid.Children.Add(text);
@@ -1025,7 +1074,10 @@ class MainWindow : Window
         // Whenever it has conflicts, even with another Claude session on it: the new one is followed instead.
         if (!closed && p.IsAuthor && p.Conflicts) item("Ask Claude to resolve conflicts", () => AskReview(p, "conflicts", "Ask Claude to resolve conflicts"));
         item("Copy link", () => CopyLink(p));
-        item(hidden ? "Unhide" : "Hide PR", () => SetHidden(p, !hidden));
+        item(hidden ? "Unhide" : "Hide PR", () => Mark(settings.Hidden, p, !hidden));
+        bool muted = settings.Muted.Contains(p.Key);
+        // Drafts and hidden ones are muted by design.
+        if (!closed && p.Group() == "unassigned" && !p.Draft && !hidden) item(muted ? "Unmute notifications" : "Mute notifications", () => Mark(settings.Muted, p, !muted));
         menu.Opened += delegate { menuOpen = true; };
         menu.Closed += delegate { menuOpen = false; };
         card.ContextMenu = menu;
@@ -1098,7 +1150,7 @@ class MainWindow : Window
         return pill;
     }
 
-    static UIElement Meta(string glyph, string text, Brush color, string tip)
+    static FrameworkElement Meta(string glyph, string text, Brush color, string tip)
     {
         var s = new StackPanel { Orientation = Orientation.Horizontal, ToolTip = tip, Background = Brushes.Transparent };
         var g = Ui.Glyph(glyph, 10.5, color);
@@ -1123,6 +1175,48 @@ class MainWindow : Window
             dot.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0.2, TimeSpan.FromSeconds(0.7)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever });
         }
         return g;
+    }
+
+    // The unresolved threads in a popover under the card, as on GitHub: a click anywhere else closes it, a click on one opens
+    // the pull request at that comment. Polls do not redraw the list while it is open (menuOpen).
+    void ShowThreads(Pr p, FrameworkElement card)
+    {
+        Popup popup = null;
+        var rows = new StackPanel();
+        foreach (Comment c in p.Threads)
+        {
+            var row = new Border { Padding = new Thickness(10, 7, 10, 8), CornerRadius = new CornerRadius(6), Background = Brushes.Transparent, Cursor = Cursors.Hand };
+            var body = new StackPanel();
+            body.Children.Add(Ui.T(c.Who ?? "?", 11.5, Ui.Sub, true));
+            // At most 3 lines, the last one ends in … when there is more.
+            body.Children.Add(new TextBlock { Text = c.Text, FontSize = 12.5, Foreground = Ui.Text, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis,
+                LineHeight = 17, LineStackingStrategy = LineStackingStrategy.BlockLineHeight, MaxHeight = 3 * 17, Margin = new Thickness(0, 2, 0, 0) });
+            row.Child = body;
+            row.ToolTip = c.Url;
+            row.MouseEnter += delegate { row.Background = Ui.CardHover; };
+            row.MouseLeave += delegate { row.Background = Brushes.Transparent; };
+            Comment at = c;
+            row.MouseLeftButtonUp += delegate { popup.IsOpen = false; OpenLink(at.Url, p); };
+            rows.Children.Add(row);
+        }
+        popup = new Popup
+        {
+            PlacementTarget = card, Placement = PlacementMode.Bottom, StaysOpen = false, AllowsTransparency = true, Width = card.ActualWidth,
+            Child = new Border { Background = Ui.Card, BorderBrush = Ui.Edge, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(4),
+                Margin = new Thickness(0, 2, 0, 0), Child = new ScrollViewer { Content = rows, MaxHeight = 380, VerticalScrollBarVisibility = ScrollBarVisibility.Auto } }
+        };
+        popup.Opened += delegate { menuOpen = true; };
+        popup.Closed += delegate { menuOpen = false; };
+        popup.IsOpen = true;
+    }
+
+    // A link from the site or from Claude: a web address only (a file or program address would run it), else the pull request.
+    void OpenLink(string url, Pr p)
+    {
+        Uri uri;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out uri) || (uri.Scheme != "https" && uri.Scheme != "http")) { OpenPr(p); return; }
+        try { Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true }); }
+        catch (Win32Exception e) { footer.Text = "Could not open " + uri.AbsoluteUri + ": " + e.Message; }
     }
 
     void OpenPr(Pr p)
@@ -1374,7 +1468,8 @@ class MainWindow : Window
             "Someone commented, approved or requested changes."));
         popups.Children.Add(Toggle("Replies to my reviews", settings.NotifyReplies, v => settings.NotifyReplies = v, settings.Popups, 1));
         popups.Children.Add(Toggle("Others' pull requests nobody reviews", settings.NotifyUnassigned, v => settings.NotifyUnassigned = v, settings.Popups, 1,
-            "After 1 hour, 4 hours and 1 day without a reviewer."));
+            "After 1 hour, 4 hours and 1 day without a reviewer, then once a day on weekdays, at a random time between 9:00 and 17:00 "
+            + "(never the same hour two days in a row). Not for muted ones."));
 
         StackPanel checks = Section("CHECKS");
         Grid.SetIsSharedSizeScope(checks, true); // the minute boxes line up

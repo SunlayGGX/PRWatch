@@ -28,6 +28,17 @@ using Microsoft.Win32;
 class Ev { public string Who, Name, Kind; public DateTime At; } // Kind: comment, approve or changes (requested)
 class Person { public string Who, Name, Avatar, Verdict; } // a reviewer. Verdict: approve, changes (requested), or null
 
+// An unresolved review thread: who opened it, its first comment on one line, shortened (the panel shows 3 lines), a link to it.
+class Comment
+{
+    public string Who, Text, Url;
+    public static Comment Of(string who, string text, string url)
+    {
+        text = Regex.Replace(text ?? "", @"\s+", " ").Trim();
+        return new Comment { Who = who, Text = text.Length > 400 ? text.Substring(0, 400) : text, Url = url };
+    }
+}
+
 class Pr
 {
     public string Key, Watch, Kind, Repo, Url, Title, Source, Target, Author, AuthorName, Avatar, Me, MergeMethod; // Avatar: the author's picture URL, or null
@@ -37,7 +48,8 @@ class Pr
     public bool Draft, SameRepo = true, IsAuthor, IsReviewer, HasReviewers, Approved, ChangesRequested, MyApproved, MyChanges, Conflicts, Mergeable;
     public List<Ev> Events = new List<Ev>();
     public List<Person> Reviewers = new List<Person>(); // requested, assigned, or who reviewed; the author never
-    public DateTime NotifiedAt, SeenEventAt, StaleFor; // notification markers, kept across polls and restarts
+    public List<Comment> Threads = new List<Comment>(); // the unresolved ones Unresolved counts, when the site tells them
+    public DateTime NotifiedAt, SeenEventAt, StaleFor, RemindAt; // notification markers, kept across polls and restarts
     public int UnassignedLevel;
 
     // author, assigned (you review it), unassigned (no reviewer yet), or null: someone else reviews it, not shown
@@ -81,6 +93,7 @@ class Settings
     public double Left, Top, Width = 480, Height = 700;
     public List<string> Collapsed = new List<string>();
     public List<string> Hidden = new List<string>(); // Pr.Key of pull requests hidden from their group
+    public List<string> Muted = new List<string>(); // Pr.Key of unassigned pull requests whose no-reviewer popups are off
     public string ReviewEffort = "high", ReviewNotes = ""; // "Ask Claude to review": effort of that session only, and what to focus on
     public bool ReviewInLauncher = true; // open it in Claude Launcher's window for the repository's clone, when Claude Launcher runs
     // Approve and request changes: "dialog" (one menu item opens a dialog that asks which) or "menu" (a submenu each, with Claude or directly)
@@ -386,7 +399,7 @@ class GitHubRepo : Repo
     latestOpinionatedReviews(first: 20) { nodes { author { login avatarUrl(size: 32) ... on User { name } } state } }
     reviews(last: 30) { nodes { author { login avatarUrl(size: 32) ... on User { name } } state submittedAt } }
     comments(last: 30) { nodes { author { login } createdAt } }
-    reviewThreads(first: 50) { nodes { isResolved comments(first: 20) { nodes { author { login } createdAt } } } }
+    reviewThreads(first: 50) { nodes { isResolved comments(first: 20) { nodes { author { login } createdAt bodyText url } } } }
     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
   } } } }";
 
@@ -436,7 +449,12 @@ class GitHubRepo : Repo
         foreach (object c in J.L(n, "comments.nodes")) p.Events.Add(Event(J.S(c, "author.login"), null, "comment", J.T(c, "createdAt")));
         foreach (object t in J.L(n, "reviewThreads.nodes"))
         {
-            if (!J.B(t, "isResolved")) p.Unresolved++;
+            if (!J.B(t, "isResolved"))
+            {
+                p.Unresolved++;
+                object first = J.L(t, "comments.nodes").FirstOrDefault();
+                p.Threads.Add(Comment.Of(J.S(first, "author.login"), J.S(first, "bodyText"), J.S(first, "url") ?? p.Url));
+            }
             foreach (object c in J.L(t, "comments.nodes")) p.Events.Add(Event(J.S(c, "author.login"), null, "comment", J.T(c, "createdAt")));
         }
         bool approved = false, changes = false;
@@ -553,7 +571,11 @@ class GitLabRepo : Repo
         foreach (object d in J.L(Api.Get(mr + "/discussions?per_page=100"), null))
         {
             object[] notes = J.L(d, "notes").ToArray();
-            if (notes.Any(n => J.B(n, "resolvable") && !J.B(n, "resolved"))) p.Unresolved++;
+            if (notes.Any(n => J.B(n, "resolvable") && !J.B(n, "resolved")))
+            {
+                p.Unresolved++;
+                p.Threads.Add(Comment.Of(J.S(notes[0], "author.name"), J.S(notes[0], "body"), p.Url + "#note_" + J.S(notes[0], "id")));
+            }
             foreach (object n in notes)
             {
                 string body = J.S(n, "body") ?? "";
@@ -667,7 +689,11 @@ class BitbucketRepo : Repo
         {
             if (J.B(c, "deleted") || J.B(c, "pending")) continue; // pending: a draft comment not posted yet
             // Each top-level comment opens a thread Bitbucket can resolve, the general ones too, not only those on code.
-            if (J.At(c, "parent") == null && J.At(c, "resolution") == null) p.Unresolved++;
+            if (J.At(c, "parent") == null && J.At(c, "resolution") == null)
+            {
+                p.Unresolved++;
+                p.Threads.Add(Comment.Of(J.S(c, "user.display_name"), J.S(c, "content.raw"), J.S(c, "links.html.href") ?? p.Url + "#comment-" + J.S(c, "id")));
+            }
             p.Events.Add(Event(J.S(c, "user.uuid"), J.S(c, "user.display_name"), "comment", J.T(c, "created_on")));
         }
         p.Place(me);
@@ -980,13 +1006,14 @@ static class Claude
             + "request with: number, title, url, source and target branch, author (login), createdAt and updatedAt (ISO 8601), draft, reviewers "
             + "(logins of requested reviewers, assignees other than the author, and anyone who reviewed), approved (approved enough to merge), "
             + "changesRequested (a reviewer currently requests changes), myApproved and myChangesRequested (the same, by me), ci (success, "
-            + "pending, failed or none, for the latest commit), conflicts, unresolved (open review threads), and events: every comment, approval "
+            + "pending, failed or none, for the latest commit), conflicts, unresolved (open review threads), threads (for each open review thread: "
+            + "who opened it, text (its first comment, at most 300 characters) and url (the link straight to that comment)), and events: every comment, approval "
             + "and change request, with who (login), kind (comment, approve or changes) and at (ISO 8601).\n"
             + (before.Count == 0 ? "" : "These were open last time: " + string.Join(", ", before.Select(p => p.Number)) + ". For each one not open "
             + "anymore, report its state: merged or declined.\n")
             + "\nAnswer with this JSON only, nothing else:\n{\"me\":\"login\",\"prs\":[{\"number\":1,\"title\":\"\",\"url\":\"\",\"source\":\"\",\"target\":\"\","
             + "\"author\":\"\",\"createdAt\":\"\",\"updatedAt\":\"\",\"draft\":false,\"reviewers\":[],\"approved\":false,\"changesRequested\":false,"
-            + "\"myApproved\":false,\"myChangesRequested\":false,\"ci\":\"none\",\"conflicts\":false,\"unresolved\":0,\"events\":[{\"who\":\"\",\"kind\":\"comment\","
+            + "\"myApproved\":false,\"myChangesRequested\":false,\"ci\":\"none\",\"conflicts\":false,\"unresolved\":0,\"threads\":[{\"who\":\"\",\"text\":\"\",\"url\":\"\"}],\"events\":[{\"who\":\"\",\"kind\":\"comment\","
             + "\"at\":\"\"}]}],\"closed\":[{\"number\":1,\"state\":\"merged\"}]}";
         object o = Json(Ask(prompt, 15));
         string me = J.S(o, "me");
@@ -1009,6 +1036,7 @@ static class Claude
             p.Ci = J.S(x, "ci") ?? "none";
             p.Conflicts = J.B(x, "conflicts");
             p.Unresolved = J.I(x, "unresolved");
+            foreach (object t in J.L(x, "threads")) p.Threads.Add(Comment.Of(J.S(t, "who"), J.S(t, "text"), J.S(t, "url")));
             p.Mergeable = !p.Conflicts && (p.Ci == "success" || p.Ci == "none") && !p.Draft;
             foreach (object e in J.L(x, "events")) p.Events.Add(new Ev { Who = J.S(e, "who"), Name = J.S(e, "who"), Kind = J.S(e, "kind"), At = J.T(e, "at") });
             foreach (object v in J.L(x, "reviewers")) p.Saw(v as string, null, null);
@@ -1562,19 +1590,34 @@ static class Notify
         to.SeenEventAt = from.SeenEventAt;
         to.StaleFor = from.StaleFor;
         to.UnassignedLevel = from.UnassignedLevel;
+        to.RemindAt = from.RemindAt;
     }
 
-    // What to tell the user about p now, or null. Marks what it tells, and what a switched-off setting skips.
+    // What to tell the user about p now, or null. Marks what it tells, and what a switched-off setting skips. Drafts and hidden
+    // ones are never told, muted by design; marked all the same, so showing one again does not bring back what was due meanwhile.
     public static string Check(Pr p, Settings s, DateTime now)
+    {
+        string message = Due(p, s, now);
+        return p.Draft || s.Hidden.Contains(p.Key) ? null : message;
+    }
+
+    static string Due(Pr p, Settings s, DateTime now)
     {
         if (p.State != "open") return null;
         string group = p.Group();
         if (group == "unassigned")
         {
+            // Muted ones are marked but never told, as when the setting is off: unmuting does not bring back what was due meanwhile.
+            bool quiet = !s.NotifyUnassigned || s.Muted.Contains(p.Key);
             int level = Unassigned.Count(t => now - p.Created >= t);
-            if (level <= p.UnassignedLevel) return null;
+            string say = null;
+            if (level > p.UnassignedLevel) say = UnassignedText[level];
+            else if (level == Unassigned.Length && p.RemindAt != DateTime.MinValue && now >= p.RemindAt)
+                say = "no reviewer for " + (int)(now - p.Created).TotalDays + " days";
             p.UnassignedLevel = level;
-            return s.NotifyUnassigned ? UnassignedText[level] : null;
+            // After a day, once a day: no RemindAt yet (state from an older version) schedules the next one without telling.
+            if (level == Unassigned.Length && (say != null || p.RemindAt == DateTime.MinValue)) p.RemindAt = NextWorkday(now, p.RemindAt);
+            return quiet ? null : say;
         }
         if (group == null || now - p.NotifiedAt < Gap) return null;
         string message = null;
@@ -1604,6 +1647,20 @@ static class Notify
         return message;
     }
 
+    // The next weekday at a random time in working hours, never in the same hour as the previous one: a reminder due at the
+    // same hour every day would always land when the user is away.
+    // shortcut: working hours fixed at 9:00-17:00 local, Monday to Friday; make them a setting if someone works other hours.
+    static readonly Random random = new Random();
+    public static DateTime NextWorkday(DateTime now, DateTime previous)
+    {
+        DateTime day = now.ToLocalTime().Date.AddDays(1);
+        while (day.DayOfWeek == DayOfWeek.Saturday || day.DayOfWeek == DayOfWeek.Sunday) day = day.AddDays(1);
+        int lastHour = previous == DateTime.MinValue ? -1 : previous.ToLocalTime().Hour;
+        DateTime at;
+        do at = day.AddMinutes(9 * 60 + random.Next(8 * 60)); while (at.Hour == lastHour);
+        return at.ToUniversalTime();
+    }
+
     static string Summary(IEnumerable<Ev> events)
     {
         string text = string.Join("; ", events.GroupBy(e => e.Kind).OrderBy(g => g.Key == "changes" ? 0 : g.Key == "approve" ? 1 : 2).Select(g =>
@@ -1624,6 +1681,28 @@ static class Look
         if (group == "author") return p.ChangesRequested ? "changes" : p.Approved ? (p.Mergeable ? "ready" : "approved") : "waiting";
         if (group == "assigned") return Reviewed(p) ? "reviewed" : "pending";
         return null;
+    }
+
+    // Search, case ignored: a space means OR, a comma AND, which binds first (a,b c: a and b, or c; spaces around a comma do not count).
+    // "a phrase" or 'a phrase' is one term, spaces and commas included. An unclosed quote runs to the end: a phrase being typed filters.
+    public static bool Matches(Pr p, string query)
+    {
+        var any = new List<List<string>>(); // OR of ANDs
+        bool join = false;
+        foreach (Match m in Regex.Matches(query ?? "", "\"([^\"]*)\"?|'([^']*)'?|(,)|([^\\s,]+)"))
+        {
+            if (m.Groups[3].Success) { join = true; continue; }
+            string term = m.Groups[1].Value + m.Groups[2].Value + m.Groups[4].Value;
+            if (term.Length == 0) continue;
+            if (join && any.Count > 0) any[any.Count - 1].Add(term);
+            else any.Add(new List<string> { term });
+            join = false;
+        }
+        if (any.Count == 0) return true;
+        // One field per line: a phrase never spans two fields.
+        string text = string.Join("\n", new[] { p.Title, p.Source, p.Target, p.Repo, p.Ref(), p.Author, p.AuthorName }
+            .Concat(p.Reviewers.SelectMany(r => new[] { r.Who, r.Name })).Where(x => x != null));
+        return any.Any(all => all.All(t => text.IndexOf(t, StringComparison.OrdinalIgnoreCase) >= 0));
     }
 
     // Approved; or commented or requested changes, and the author has not answered since.
@@ -1866,13 +1945,15 @@ static class SelfTest
             + "\"latestOpinionatedReviews\":{\"nodes\":[{\"author\":{\"login\":\"carol\"},\"state\":\"APPROVED\"}]},"
             + "\"reviews\":{\"nodes\":[{\"author\":{\"login\":\"bob\"},\"state\":\"COMMENTED\",\"submittedAt\":\"2026-01-01T11:00:00Z\"}]},"
             + "\"comments\":{\"nodes\":[{\"author\":{\"login\":\"alice\"},\"createdAt\":\"2026-01-01T11:30:00Z\"}]},"
-            + "\"reviewThreads\":{\"nodes\":[{\"isResolved\":false,\"comments\":{\"nodes\":[]}},{\"isResolved\":true,\"comments\":{\"nodes\":[]}}]},"
+            + "\"reviewThreads\":{\"nodes\":[{\"isResolved\":false,\"comments\":{\"nodes\":[{\"author\":{\"login\":\"bob\"},\"createdAt\":\"2026-01-01T11:10:00Z\","
+            + "\"bodyText\":\"Typo\\n  here\",\"url\":\"u#r1\"}]}},{\"isResolved\":true,\"comments\":{\"nodes\":[]}}]},"
             + "\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"SUCCESS\"}}}]}}";
         var gh = (GitHubRepo)a;
         Pr asBob = gh.Read(J.Parse(node), "bob", "SQUASH"), asAlice = gh.Read(J.Parse(node), "alice", "SQUASH");
         check(asBob.Group() == "assigned" && asBob.Unresolved == 1 && asBob.Approved && asBob.Ci == "success" && Look.Icon(asBob) == "pending", "github reviewer view");
         check(asAlice.Group() == "author" && Look.Icon(asAlice) == "ready" && asAlice.Ref() == "#7", "github author view");
         check(asAlice.AuthorName == "Alice A" && asAlice.Avatar == "https://x/a", "github author name and avatar");
+        check(asBob.Threads.Count == 1 && asBob.Threads[0].Who == "bob" && asBob.Threads[0].Text == "Typo here" && asBob.Threads[0].Url == "u#r1", "github open threads");
         check(string.Join(",", asAlice.Reviewers.Select(v => v.Who + ":" + v.Verdict)) == "bob:,carol:approve", "github reviewers and their verdicts");
 
         var s = new Settings();
@@ -1914,6 +1995,26 @@ static class SelfTest
         check(Notify.Check(u, s, t0.AddMinutes(59)) == null && Notify.Check(u, s, t0.AddMinutes(61)) == "no reviewer for over 1 hour"
             && Notify.Check(u, s, t0.AddHours(2)) == null && Notify.Check(u, s, t0.AddHours(5)) == "no reviewer for over 4 hours"
             && Notify.Check(u, s, t0.AddDays(2)) == "no reviewer for over a day", "unassigned steps");
+        DateTime next = u.RemindAt.ToLocalTime();
+        check(next.Hour >= 9 && next.Hour < 17 && next.DayOfWeek != DayOfWeek.Saturday && next.DayOfWeek != DayOfWeek.Sunday
+            && next.Date > t0.AddDays(2).ToLocalTime().Date && Notify.Check(u, s, u.RemindAt.AddMinutes(-1)) == null
+            && (Notify.Check(u, s, u.RemindAt) ?? "").StartsWith("no reviewer for ") && u.RemindAt.ToLocalTime().Hour != next.Hour
+            && u.RemindAt.ToLocalTime().Date > next.Date, "daily reminder, working hours, another hour");
+        var hiding = new Settings();
+        hiding.Hidden.Add("k");
+        var hid = new Pr { Key = "k", Author = "x", Me = "me", Created = t0 };
+        Func<bool, Pr> draft = on => new Pr { Author = "x", Me = "me", Created = t0, Draft = on };
+        check(Notify.Check(hid, hiding, t0.AddHours(2)) == null && hid.UnassignedLevel == 1 && Notify.Check(draft(true), s, t0.AddHours(2)) == null
+            && Notify.Check(draft(false), s, t0.AddHours(2)) == "no reviewer for over 1 hour", "hidden ones and drafts not told");
+        var myDraft = new Pr { Author = "me", Me = "me", IsAuthor = true, Draft = true, Created = t0, Updated = t0 };
+        Notify.Seed(myDraft, t0);
+        myDraft.Events.Add(new Ev { Who = "rev", Name = "Rev", Kind = "approve", At = t0.AddMinutes(1) });
+        check(Notify.Check(myDraft, s, t0.AddMinutes(2)) == null, "own draft not told either");
+        var muting = new Settings();
+        muting.Muted.Add("m");
+        var muted = new Pr { Key = "m", Author = "x", Me = "me", Created = t0 };
+        check(Notify.Check(muted, muting, t0.AddHours(2)) == null && Notify.Check(muted, s, t0.AddHours(3)) == null
+            && Notify.Check(muted, s, t0.AddHours(5)) == "no reviewer for over 4 hours", "muted: marked, not told; unmuted: told again");
         var mine = new Pr { Author = "me", Me = "me", IsAuthor = true, Created = t0, Updated = t0 };
         check(!(Notify.Check(mine, s, t0.AddDays(2)) ?? "").StartsWith("no reviewer"), "own PR is never unassigned");
 
@@ -1924,6 +2025,14 @@ static class SelfTest
         icon.ChangesRequested = true;
         check(Look.Icon(icon) == "changes", "changes win");
         check(Look.Age(TimeSpan.FromMinutes(5)) == "5m" && Look.Age(TimeSpan.FromMinutes(130)) == "2h 10m" && Look.Age(TimeSpan.FromHours(50)) == "2d 2h", "ages");
+        var sought = new Pr { Kind = "github", Number = 42, Title = "Fix the login page", Source = "feature/PLAT-9-login", Target = "main", Repo = "web", Author = "alice" };
+        sought.Saw("bob", "Bob Builder", null);
+        check(Look.Matches(sought, " ") && Look.Matches(sought, "nothing LOGIN") && Look.Matches(sought, "plat-9") && Look.Matches(sought, "builder")
+            && Look.Matches(sought, "#42") && Look.Matches(sought, "\"the login\"") && Look.Matches(sought, "zzz 'fix the'") && Look.Matches(sought, "\"fix the lo")
+            && Look.Matches(sought, "it's alice") && !Look.Matches(sought, "\"login fix\"") && !Look.Matches(sought, "'the  login'")
+            && !Look.Matches(sought, "\"main web\"") && !Look.Matches(sought, "zzz"), "search");
+        check(Look.Matches(sought, "fix,login") && Look.Matches(sought, "fix , bob") && !Look.Matches(sought, "fix, zzz") && Look.Matches(sought, "zzz,fix login")
+            && !Look.Matches(sought, "zzz,fix sam") && !Look.Matches(sought, "\"fix,login\"") && Look.Matches(sought, ",login,"), "search and");
         check(Browser.Matches("Fix it by alice · Pull Request #7 · owner/repo", asAlice) && !Browser.Matches("Fix it · Pull Request #70", asAlice), "tab match");
         check(new[] { "origin\tgit@gitlab.com:Group/Sub/Project.git (fetch)", "o https://user:tok@gitlab.com/group/sub/project (push)",
             "o ssh://git@gitlab.com:2222/group/sub/project.git (fetch)", "o https://www.gitlab.com/group/sub/project/ (fetch)" }

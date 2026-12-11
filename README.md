@@ -13,7 +13,10 @@ which one needs you.
   **Closed**: merged or declined since the last check, greyed out with the result; *Clear all* or the × removes them, and they go by
   themselves after a day.
 - Each row: title, the author's picture (their name when there is none; on your own pull requests, its reviewers' instead, ringed
-  green when they approved and red when they requested changes), repository and number, branch → target, how long it has been open, unresolved comments.
+  green when they approved and red when they requested changes), repository and number, branch → target, how long it has been open,
+  unresolved comments, and its review state (*Approved* green, *Changes requested* red, *Not reviewed* gray). Click the unresolved
+  comments count to list the open threads (first comment, 3 lines at most); click one to open the pull request at that comment.
+  A click anywhere else closes the list.
 - **Click** a pull request: the browser tab already showing it comes forward (found with UI Automation in Chrome, Edge, Brave, Vivaldi,
   Opera, Firefox), or a new tab opens.
 - **Right-click > Assign to me** (pull requests nobody reviews yet) adds you as a reviewer; where GitHub refuses a self-requested
@@ -55,6 +58,12 @@ which one needs you.
 - **Right-click > Copy link**, or the chain button that shows when you point at a pull request, copies its link.
 - **Right-click > Hide PR** moves a pull request to a *Hidden* subgroup at the bottom of its group, folded until you click it.
   **Right-click > Unhide** brings it back. Hidden pull requests are remembered across restarts.
+- **Search** (Ctrl+F) filters by title, branch, repository, number, author or reviewer, case ignored. A space means OR
+  (`fix login`: fix or login), a comma AND, which goes first (`fix,login sam`: fix and login, or sam). In `"double"` or
+  `'single'` quotes spaces and commas are kept (`"fix login"`, as written). Esc clears.
+- Drafts go to a folded *Drafts* row at the bottom of their group, like *Hidden* (a hidden draft stays in *Hidden*).
+- **Right-click > Mute notifications** (pull requests nobody reviews yet) stops its no-reviewer popups, marked *Muted* on the row,
+  until **Right-click > Unmute notifications**. Remembered across restarts.
 
 ## Icons
 
@@ -78,7 +87,10 @@ resolve conflicts**). Bitbucket is checked for conflicts on the pull requests yo
   to act;
 - someone commented, approved or requested changes on your pull request;
 - the author replied to your review;
-- someone else's pull request has no reviewer after 1 hour, 4 hours, 1 day.
+- someone else's pull request has no reviewer after 1 hour, 4 hours, 1 day, then once a day on weekdays at a random time between
+  9:00 and 17:00 (never the same hour two days running, so it does not always land when you are away). Not for muted ones.
+
+Drafts and hidden pull requests never raise a popup: they are muted by design.
 
 At most one popup per pull request every 30 minutes; what happens meanwhile is told in the next one. Several at once are grouped.
 
