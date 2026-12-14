@@ -1135,6 +1135,7 @@ class MainWindow : Window
         if (image == null) { asName(); return box; }
         EventHandler<ExceptionEventArgs> failed = delegate { avatars[avatar] = null; asName(); };
         image.DownloadFailed += failed;
+        if (!closed && p.IsAuthor && p.Draft) item("Mark ready for review", () => MarkReady(p));
         image.DecodeFailed += failed;
         box.Child = new Ellipse { Width = 16, Height = 16, Fill = new ImageBrush(image), Stroke = verdict ?? Ui.Edge, StrokeThickness = verdict == null ? 1 : 1.5 };
         return box;
@@ -1364,6 +1365,24 @@ class MainWindow : Window
     {
         bool changed = false;
         foreach (var e in state.Reviews.ToList())
+    void MarkReady(Pr p)
+    {
+        footer.Text = "Marking " + p.Repo + " " + p.Ref() + " ready for review…";
+        Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
+        var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
+        Task.Run(() => Merger.Ready(hosts, w, p)).ContinueWith(t =>
+        {
+            if (t.IsFaulted)
+            {
+                Dialog.Ask(this, "Mark ready for review", p.Repo + " " + p.Ref() + " is still a draft: " + t.Exception.InnerException.Message, "OK");
+                UpdateFooter();
+                return;
+            }
+            footer.Text = t.Result;
+            if (w != null) Poll(new List<Watch> { w }, null); // it leaves Drafts
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
         {
             string before = e.Value.Status;
             bool worked = e.Value.Worked;

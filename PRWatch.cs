@@ -338,6 +338,8 @@ abstract class Repo
     public virtual bool RequestChanges(Pr p) { return false; } // shortcut: GitLab documents none, Claude does it there
 
     public static Repo Parse(string text)
+    // Takes the PR out of draft: ready for review. False: the API cannot do it here, Claude does.
+    public abstract bool Ready(Pr p);
     {
         Uri u;
         if (!Uri.TryCreate((text ?? "").Trim(), UriKind.Absolute, out u) || (u.Scheme != "https" && u.Scheme != "http"))
@@ -403,13 +405,15 @@ class GitHubRepo : Repo
     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
   } } } }";
 
-    object Query(string query)
+    // id: a node id, as $id. GitHub ignores the variables a query does not declare.
+    object Query(string query, string id = null)
     {
         string owner = Slug.Split('/')[0];
         object o = Api.Send("POST", Graph, new Dictionary<string, object> {
-            { "query", query }, { "variables", new Dictionary<string, object> { { "owner", owner }, { "name", Name } } } });
+            { "query", query }, { "variables", new Dictionary<string, object> { { "owner", owner }, { "name", Name }, { "id", id } } } });
         object error = J.L(o, "errors").FirstOrDefault();
-        if (error != null) throw new ApiException(J.S(error, "type") == "NOT_FOUND" ? 404 : 400, J.S(error, "message"));
+        string type = J.S(error, "type"); // FORBIDDEN: the token may not, so Claude can take over
+        if (error != null) throw new ApiException(type == "NOT_FOUND" ? 404 : type == "FORBIDDEN" ? 403 : 400, J.S(error, "message"));
         return J.At(o, "data");
     }
 
@@ -521,6 +525,14 @@ class GitHubRepo : Repo
     }
 }
 
+
+    public override bool Ready(Pr p) // GraphQL only: REST has no call for it
+    {
+        string id = J.S(Query("query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { pullRequest(number: "
+            + p.Number.ToString(CultureInfo.InvariantCulture) + ") { id } } }"), "repository.pullRequest.id");
+        Query("mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { clientMutationId } }", id);
+        return true;
+    }
 class GitLabRepo : Repo
 {
     public GitLabRepo() { Kind = "gitlab"; }
@@ -626,6 +638,17 @@ class GitLabRepo : Repo
     public override void Approve(Pr p) { Api.Send("POST", Base + "/merge_requests/" + p.Number + "/approve", null); }
 }
 
+
+    // GitLab's draft is its title's prefix. None found (an old WIP: one): Claude does it.
+    public override bool Ready(Pr p)
+    {
+        string mr = Base + "/merge_requests/" + p.Number, title = J.S(Api.Get(mr), "title"), ready = Undraft(title);
+        if (ready == title) return false;
+        Api.Send("PUT", mr, new Dictionary<string, object> { { "title", ready } });
+        return true;
+    }
+
+    public static string Undraft(string title) { return Regex.Replace(title ?? "", @"^\s*((\[draft\]|\(draft\)|draft:)\s*)+", "", RegexOptions.IgnoreCase); }
 class BitbucketRepo : Repo
 {
     public BitbucketRepo() { Kind = "bitbucket"; }
@@ -754,6 +777,13 @@ class BitbucketRepo : Repo
     public override bool RequestChanges(Pr p) { Api.Send("POST", Base + "/pullrequests/" + p.Number + "/request-changes", null); return true; }
 }
 
+
+    public override bool Ready(Pr p)
+    {
+        string pr = Base + "/pullrequests/" + p.Number;
+        Api.Send("PUT", pr, new Dictionary<string, object> { { "title", J.S(Api.Get(pr), "title") }, { "draft", false } }); // Bitbucket wants the title
+        return true;
+    }
 // Logins: a token saved in settings for the host, git's saved login, the sign-in of GitHub CLI (gh) or GitLab CLI (glab).
 static class Auth
 {
@@ -1071,6 +1101,14 @@ static class Claude
 
     public const string ChangesText = "Changes requested: see my review comments.";
 
+    public static void Ready(Repo r, Pr p)
+    {
+        string prompt = "Mark pull/merge request " + p.Ref() + " of " + r.Url + " (" + r.Site + ") ready for review, so it is no longer a draft: " + p.Url
+            + ".\n" + How + "\nChange nothing else. Answer with this JSON only, nothing else: {\"ok\":true,\"message\":\"what you did, or what failed\"}";
+        object o = Json(Ask(prompt, 10));
+        if (!J.B(o, "ok")) throw new InvalidOperationException(J.S(o, "message") ?? "Claude could not mark it ready for review.");
+    }
+
     public static void RequestChanges(Repo r, Pr p)
     {
         string prompt = "Request changes on pull/merge request " + p.Ref() + " of " + r.Url + " (" + r.Site + ") as the signed-in account: " + p.Url
@@ -1174,6 +1212,12 @@ static class Merger
 
     public static string Approve(Dictionary<string, HostAuth> hosts, Watch w, Pr p)
     {
+    public static string Ready(Dictionary<string, HostAuth> hosts, Watch w, Pr p)
+    {
+        return Act(hosts, w, p, r => r.Ready(p) ? p.Repo + " " + p.Ref() + " is ready for review." : null,
+            r => { Claude.Ready(r, p); return "Claude marked " + p.Repo + " " + p.Ref() + " ready for review."; });
+    }
+
         return Act(hosts, w, p, r => { r.Approve(p); return "You approved " + p.Repo + " " + p.Ref() + "."; },
             r => { Claude.Approve(r, p); return "Claude approved " + p.Repo + " " + p.Ref() + " for you."; });
     }
@@ -1944,6 +1988,8 @@ static class SelfTest
             + "\"author\":{\"login\":\"alice\",\"name\":\"Alice A\",\"avatarUrl\":\"https://x/a\"},\"assignees\":{\"nodes\":[]},\"reviewRequests\":{\"nodes\":[{\"requestedReviewer\":{\"login\":\"bob\"}}]},"
             + "\"latestOpinionatedReviews\":{\"nodes\":[{\"author\":{\"login\":\"carol\"},\"state\":\"APPROVED\"}]},"
             + "\"reviews\":{\"nodes\":[{\"author\":{\"login\":\"bob\"},\"state\":\"COMMENTED\",\"submittedAt\":\"2026-01-01T11:00:00Z\"}]},"
+        check(GitLabRepo.Undraft("Draft: [draft] Fix it") == "Fix it" && GitLabRepo.Undraft("(DRAFT)Fix draft: it") == "Fix draft: it"
+            && GitLabRepo.Undraft("Fix it") == "Fix it", "gitlab undraft");
             + "\"comments\":{\"nodes\":[{\"author\":{\"login\":\"alice\"},\"createdAt\":\"2026-01-01T11:30:00Z\"}]},"
             + "\"reviewThreads\":{\"nodes\":[{\"isResolved\":false,\"comments\":{\"nodes\":[{\"author\":{\"login\":\"bob\"},\"createdAt\":\"2026-01-01T11:10:00Z\","
             + "\"bodyText\":\"Typo\\n  here\",\"url\":\"u#r1\"}]}},{\"isResolved\":true,\"comments\":{\"nodes\":[]}}]},"

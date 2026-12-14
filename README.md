@@ -67,6 +67,8 @@ which one needs you.
 
 ## Icons
 
+- **Right-click > Mark ready for review** (your own drafts only) takes it out of draft. Through the API with your login, else Claude
+  does it.
 Pull requests you wrote:
 - blinking green: approved, checks passed, no conflict. **Right-click > Merge to target branch** merges it (repository's merge method),
   retargets the open pull requests based on its branch, then deletes the branch (kept when it lives in a fork). With a board,
