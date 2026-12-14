@@ -61,14 +61,19 @@ which one needs you.
 - **Search** (Ctrl+F) filters by title, branch, repository, number, author or reviewer, case ignored. A space means OR
   (`fix login`: fix or login), a comma AND, which goes first (`fix,login sam`: fix and login, or sam). In `"double"` or
   `'single'` quotes spaces and commas are kept (`"fix login"`, as written). Esc clears.
+- **Organisations**: repositories are grouped by the owner, group or workspace in their address (`github.com/acme/web`: acme; the
+  same name on two sites is one organisation). With two or more, tabs above the search show *All* or one of them, each with the
+  number of pull requests waiting for you there, and **Ctrl+Tab** goes to the next. The tab only filters the panel: every
+  repository is still checked and pops up, whichever is shown, and popups name the organisation. In *All*, each row's
+  repository starts with its organisation, in that organisation's color; Settings lists the repositories under each.
 - Drafts go to a folded *Drafts* row at the bottom of their group, like *Hidden* (a hidden draft stays in *Hidden*).
+- **Right-click > Mark ready for review** (your own drafts only) takes it out of draft. Through the API with your login, else Claude
+  does it.
 - **Right-click > Mute notifications** (pull requests nobody reviews yet) stops its no-reviewer popups, marked *Muted* on the row,
   until **Right-click > Unmute notifications**. Remembered across restarts.
 
 ## Icons
 
-- **Right-click > Mark ready for review** (your own drafts only) takes it out of draft. Through the API with your login, else Claude
-  does it.
 Pull requests you wrote:
 - blinking green: approved, checks passed, no conflict. **Right-click > Merge to target branch** merges it (repository's merge method),
   retargets the open pull requests based on its branch, then deletes the branch (kept when it lives in a fork). With a board,

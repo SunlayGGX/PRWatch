@@ -433,6 +433,10 @@ class MainWindow : Window
     readonly HashSet<string> showHidden = new HashSet<string>(); // folded subgroups (Drafts, Hidden) that are open
     readonly DispatcherTimer reviewTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) }; // runs while Claude reviews something
     Pr balloonPr;
+    List<string> balloonOrgs; // a popup about several pull requests: their organisations, shown when it is clicked
+    List<string> orgs = new List<string>(); // see Orient
+    string focus; // the organisation shown, as in orgs; null: all
+    readonly WrapPanel orgBar = new WrapPanel { Margin = new Thickness(14, 10, 14, 0) };
     TextBox addBox, notesBox;
     readonly TextBox searchBox = new TextBox { FontSize = 12.5, Padding = new Thickness(8, 4, 30, 4) };
     readonly Grid searchBar = new Grid { Margin = new Thickness(14, 10, 14, 0) };
@@ -510,6 +514,8 @@ class MainWindow : Window
         searchBar.Children.Add(searchBox);
         searchBar.Children.Add(searchHint);
         searchBar.Children.Add(searchRules);
+        DockPanel.SetDock(orgBar, Dock.Top);
+        dock.Children.Add(orgBar);
         DockPanel.SetDock(searchBar, Dock.Top);
         dock.Children.Add(searchBar);
 
@@ -530,6 +536,13 @@ class MainWindow : Window
         {
             if (e.Key == Key.F5) Poll(settings.Watches.ToList(), null);
             if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control && searchBar.IsVisible) { searchBox.Focus(); searchBox.SelectAll(); e.Handled = true; }
+            if (e.Key == Key.Tab && (Keyboard.Modifiers & ModifierKeys.Control) != 0 && orgBar.IsVisible) // next organisation, Shift: previous
+            {
+                var tabs = new List<string> { null };
+                tabs.AddRange(orgs);
+                ShowOrg(tabs[(tabs.IndexOf(focus) + ((Keyboard.Modifiers & ModifierKeys.Shift) != 0 ? tabs.Count - 1 : 1)) % tabs.Count]);
+                e.Handled = true;
+            }
         };
         var version = Ui.T("v" + BuildInfo.Version, 11, Ui.Dim);
         Grid.SetColumn(version, 2);
@@ -551,7 +564,12 @@ class MainWindow : Window
 
         tray = new Forms.NotifyIcon { Icon = Ui.TrayIcon(), Text = "PR Watch", Visible = true };
         tray.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) { if (IsVisible && IsActive) HidePanel(); else ShowPanel(); } };
-        tray.BalloonTipClicked += delegate { if (balloonPr != null) OpenPr(balloonPr); else ShowPanel(); };
+        tray.BalloonTipClicked += delegate
+        {
+            if (balloonPr != null) { OpenPr(balloonPr); return; }
+            if (balloonOrgs != null && focus != null && balloonOrgs.Any(o => !Same(o, focus))) ShowOrg(balloonOrgs.Count == 1 ? balloonOrgs[0] : null); // what it told is on screen
+            ShowPanel();
+        };
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Open PR Watch", null, delegate { ShowPanel(); });
         menu.Items.Add("Check now", null, delegate { Poll(settings.Watches.ToList(), null); });
@@ -773,13 +791,16 @@ class MainWindow : Window
         App.SaveState(state);
         if (said.Count == 0 || !settings.Popups) return;
         Pr only = said.Count == 1 ? said[0].Key : null;
+        bool many = Orgs().Count > 1; // the organisation is told, whichever is shown
         Popup(only != null ? only.Title : said.Count + " pull requests need you",
-            string.Join("\n", said.Take(4).Select(x => x.Key.Repo + " " + x.Key.Ref() + ": " + x.Value)) + (said.Count > 4 ? "\n…" : ""), only);
+            string.Join("\n", said.Take(4).Select(x => (many ? OrgOf(x.Key) + "/" : "") + x.Key.Repo + " " + x.Key.Ref() + ": " + x.Value)) + (said.Count > 4 ? "\n…" : ""), only);
+        balloonOrgs = said.Select(x => OrgOf(x.Key)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
     void Popup(string title, string text, Pr p)
     {
         balloonPr = p;
+        balloonOrgs = null;
         tray.ShowBalloonTip(10000, Cut(title, 63), Cut(text, 250), Forms.ToolTipIcon.None);
     }
 
@@ -825,15 +846,83 @@ class MainWindow : Window
         gear.ToolTip = showSettings ? "Back to the pull requests" : "Settings";
         list.Children.Clear();
         UpdateFooter();
+        Orient();
+        BuildOrgBar();
         searchBar.Visibility = showSettings || settings.Watches.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         if (showSettings) { BuildSettings(); return; }
         if (settings.Watches.Count == 0) { BuildEmpty(); return; }
         Func<Pr, bool> found = p => Look.Matches(p, searchBox.Text);
-        var open = state.Open.Where(p => p.State == "open" && found(p)).ToList();
+        var open = state.Open.Where(p => p.State == "open" && Shown(p) && found(p)).ToList();
         AddGroup("author", "Author", open.Where(p => p.Group() == "author").OrderBy(p => Array.IndexOf(new[] { "ready", "changes", "approved", "waiting" }, Look.Icon(p))).ThenBy(p => p.Created));
         AddGroup("assigned", "Assigned", open.Where(p => p.Group() == "assigned").OrderBy(p => Look.Icon(p) == "pending" ? 0 : 1).ThenBy(p => p.Created));
         AddGroup("unassigned", "Unassigned", open.Where(p => p.Group() == "unassigned").OrderBy(p => p.Created));
-        AddGroup("closed", "Closed", state.Closed.Where(found).OrderByDescending(p => p.ClosedAt));
+        AddGroup("closed", "Closed", state.Closed.Where(p => Shown(p) && found(p)).OrderByDescending(p => p.ClosedAt));
+    }
+
+    // Organisations: the owner, group or workspace of each watched address (the same name on two sites is one), in the order first
+    // watched, so adding one never recolors the others.
+    List<string> Orgs() { return settings.Watches.Select(w => Repo.Parse(w.Url).Org).Distinct(StringComparer.OrdinalIgnoreCase).ToList(); }
+    static string OrgOf(Pr p) { return Repo.Parse(p.Watch).Org; }
+    static bool Same(string a, string b) { return string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
+    bool Shown(Pr p) { return focus == null || Same(OrgOf(p), focus); }
+    // Not red, green or yellow: those tell a pull request's state.
+    static readonly Brush[] OrgColors = { Ui.Blue, Ui.Purple, Ui.Hex("#39C5CF"), Ui.Hex("#DB61A2") };
+    Brush OrgColor(string org) { return OrgColors[Math.Max(0, orgs.FindIndex(o => Same(o, org))) % OrgColors.Length]; }
+    static Border Dot(Brush color) { return new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(4), Background = color, VerticalAlignment = VerticalAlignment.Center }; }
+
+    // What is shown: one organisation, or all. A single organisation needs no choice: no tabs, nothing filtered.
+    void Orient()
+    {
+        orgs = Orgs();
+        focus = orgs.Count < 2 ? null : orgs.FirstOrDefault(o => Same(o, settings.Org));
+        Title = focus == null ? "PR Watch" : "PR Watch · " + focus; // the taskbar and Alt+Tab say it too
+    }
+
+    void ShowOrg(string org)
+    {
+        settings.Org = org;
+        App.SaveSettings(settings);
+        Render();
+    }
+
+    void BuildOrgBar()
+    {
+        orgBar.Children.Clear();
+        orgBar.Visibility = showSettings || orgs.Count < 2 ? Visibility.Collapsed : Visibility.Visible;
+        if (orgBar.Visibility == Visibility.Collapsed) return;
+        orgBar.Children.Add(OrgTab(null));
+        foreach (string o in orgs) orgBar.Children.Add(OrgTab(o));
+    }
+
+    // A tab: its color, its name and how many pull requests wait for you there, counted on the tabs not shown too.
+    UIElement OrgTab(string org)
+    {
+        bool on = Same(org, focus);
+        int waiting = state.Open.Count(p => (org == null || Same(OrgOf(p), org)) && !settings.Hidden.Contains(p.Key) && Look.NeedsYou(p));
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        if (org != null)
+        {
+            Border dot = Dot(OrgColor(org));
+            dot.Margin = new Thickness(0, 0, 7, 0);
+            row.Children.Add(dot);
+        }
+        row.Children.Add(Ui.T(org ?? "All", 12, on ? Ui.Text : Ui.Sub, on));
+        if (waiting > 0)
+        {
+            var count = Ui.Pill(waiting.ToString(), Ui.White, Ui.Accent);
+            count.CornerRadius = new CornerRadius(9);
+            count.Margin = new Thickness(7, 0, 0, 0);
+            row.Children.Add(count);
+        }
+        var tab = new Border
+        {
+            Child = row, CornerRadius = new CornerRadius(14), Padding = new Thickness(11, 4, 11, 4), Margin = new Thickness(0, 0, 6, 4), Cursor = Cursors.Hand,
+            BorderThickness = new Thickness(1), BorderBrush = on ? (org == null ? Ui.Accent : OrgColor(org)) : Ui.Rule, Background = on ? Ui.PillBack : Brushes.Transparent,
+            ToolTip = (org == null ? "Every organisation" : org) + ": " + waiting + " pull request" + (waiting == 1 ? " waits" : "s wait") + " for you.\n"
+                + "All of them are checked and pop up, whichever is shown. Ctrl+Tab: next one."
+        };
+        tab.MouseLeftButtonUp += delegate { ShowOrg(org); };
+        return tab;
     }
 
     void BuildEmpty()
@@ -883,7 +972,7 @@ class MainWindow : Window
         if (key == "closed" && all.Count > 0)
         {
             var clear = new Button { Style = (Style)FindResource("Link"), Content = "Clear all", ToolTip = "Closed pull requests also go by themselves after a day" };
-            clear.Click += delegate { state.Closed.Clear(); App.SaveState(state); Render(); };
+            clear.Click += delegate { state.Closed.RemoveAll(Shown); App.SaveState(state); Render(); }; // another organisation's stay
             Grid.SetColumn(clear, 4);
             head.Children.Add(clear);
         }
@@ -897,7 +986,7 @@ class MainWindow : Window
         if (collapsed) return;
         if (all.Count == 0)
         {
-            var none = Ui.T(searchBox.Text.Trim().Length > 0 ? "No match." : key == "closed" ? "Merged and declined pull requests show here for a day." : "Nothing here.", 12, Ui.Dim);
+            var none = Ui.T(searchBox.Text.Trim().Length > 0 ? (focus != null ? "No match in " + focus + "." : "No match.") : key == "closed" ? "Merged and declined pull requests show here for a day." : "Nothing here.", 12, Ui.Dim);
             none.Margin = new Thickness(20, 0, 0, 2);
             list.Children.Add(none);
             return;
@@ -975,7 +1064,9 @@ class MainWindow : Window
         var meta = new WrapPanel { Margin = new Thickness(0, 5, 0, 0) };
         Action<UIElement> add = e => { ((FrameworkElement)e).Margin = new Thickness(0, 0, 8, 2); meta.Children.Add(e); };
         add(Author(p));
-        add(Ui.T(p.Repo + " " + p.Ref(), 11.5, Ui.Sub));
+        var where = Ui.T(p.Repo + " " + p.Ref(), 11.5, Ui.Sub);
+        if (focus == null && orgs.Count > 1) where.Inlines.InsertBefore(where.Inlines.FirstInline, new Run(OrgOf(p) + "/") { Foreground = OrgColor(OrgOf(p)) });
+        add(where);
         // The source gets the whole line but the arrow and the target: on its own line if it does not fit after the repository.
         var branches = new DockPanel();
         Border target = Branch(p.Target);
@@ -1044,6 +1135,7 @@ class MainWindow : Window
         };
         if (icon == "ready" && !closed) item("Merge to target branch", () => Merge(p));
         if (!closed && p.Group() == "unassigned") item("Assign to me", () => Assign(p));
+        if (!closed && p.IsAuthor && p.Draft) item("Mark ready for review", () => MarkReady(p));
         if (!closed && !p.IsAuthor)
         {
             if (settings.ReviewActions == "menu")
@@ -1135,7 +1227,6 @@ class MainWindow : Window
         if (image == null) { asName(); return box; }
         EventHandler<ExceptionEventArgs> failed = delegate { avatars[avatar] = null; asName(); };
         image.DownloadFailed += failed;
-        if (!closed && p.IsAuthor && p.Draft) item("Mark ready for review", () => MarkReady(p));
         image.DecodeFailed += failed;
         box.Child = new Ellipse { Width = 16, Height = 16, Fill = new ImageBrush(image), Stroke = verdict ?? Ui.Edge, StrokeThickness = verdict == null ? 1 : 1.5 };
         return box;
@@ -1274,6 +1365,24 @@ class MainWindow : Window
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
+    void MarkReady(Pr p)
+    {
+        footer.Text = "Marking " + p.Repo + " " + p.Ref() + " ready for review…";
+        Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
+        var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
+        Task.Run(() => Merger.Ready(hosts, w, p)).ContinueWith(t =>
+        {
+            if (t.IsFaulted)
+            {
+                Dialog.Ask(this, "Mark ready for review", p.Repo + " " + p.Ref() + " is still a draft: " + t.Exception.InnerException.Message, "OK");
+                UpdateFooter();
+                return;
+            }
+            footer.Text = t.Result;
+            if (w != null) Poll(new List<Watch> { w }, null); // it leaves Drafts
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
     // Approve or request changes, in a dialog that names the pull request: no single misclick in the menu does either.
     void VerdictDialog(Pr p)
     {
@@ -1365,24 +1474,6 @@ class MainWindow : Window
     {
         bool changed = false;
         foreach (var e in state.Reviews.ToList())
-    void MarkReady(Pr p)
-    {
-        footer.Text = "Marking " + p.Repo + " " + p.Ref() + " ready for review…";
-        Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
-        var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
-        Task.Run(() => Merger.Ready(hosts, w, p)).ContinueWith(t =>
-        {
-            if (t.IsFaulted)
-            {
-                Dialog.Ask(this, "Mark ready for review", p.Repo + " " + p.Ref() + " is still a draft: " + t.Exception.InnerException.Message, "OK");
-                UpdateFooter();
-                return;
-            }
-            footer.Text = t.Result;
-            if (w != null) Poll(new List<Watch> { w }, null); // it leaves Drafts
-        }, TaskScheduler.FromCurrentSynchronizationContext());
-    }
-
         {
             string before = e.Value.Status;
             bool worked = e.Value.Worked;
@@ -1442,8 +1533,22 @@ class MainWindow : Window
     void BuildSettings()
     {
         Head("REPOSITORIES", "GitHub, GitLab (gitlab.com or your own) or Bitbucket Cloud. PR Watch reads them through their API with the login git "
-            + "already uses, else your gh / glab sign-in, else a token you give; when none works, Claude can read them instead.");
-        foreach (Watch w in settings.Watches) list.Children.Add(WatchRow(w));
+            + "already uses, else your gh / glab sign-in, else a token you give; when none works, Claude can read them instead.\n\n"
+            + "They are grouped by organisation, the owner, group or workspace in their address. With two or more, tabs above the pull "
+            + "requests show one or all; every repository is still checked and pops up, whichever is shown.");
+        foreach (var org in settings.Watches.GroupBy(w => Repo.Parse(w.Url).Org, StringComparer.OrdinalIgnoreCase))
+        {
+            if (orgs.Count > 1)
+            {
+                var caption = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4, 4, 0, 6) };
+                Border dot = Dot(OrgColor(org.Key));
+                dot.Margin = new Thickness(0, 0, 7, 0);
+                caption.Children.Add(dot);
+                caption.Children.Add(Ui.T(org.Key, 12, Ui.Sub, true));
+                list.Children.Add(caption);
+            }
+            foreach (Watch w in org) list.Children.Add(WatchRow(w));
+        }
         var add = new Grid { Margin = new Thickness(0, 4, 0, 0) };
         add.ColumnDefinitions.Add(new ColumnDefinition());
         add.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });

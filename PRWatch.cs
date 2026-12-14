@@ -98,6 +98,7 @@ class Settings
     public bool ReviewInLauncher = true; // open it in Claude Launcher's window for the repository's clone, when Claude Launcher runs
     // Approve and request changes: "dialog" (one menu item opens a dialog that asks which) or "menu" (a submenu each, with Claude or directly)
     public string ReviewActions = "dialog";
+    public string Org; // the organisation shown, or null: all. Only the panel: every one is checked and pops up whichever is shown.
 }
 
 // Everything needed to pick up where PR Watch stopped: rewritten after every poll and every minute.
@@ -323,6 +324,7 @@ abstract class Repo
     public Api Api; // set before use, with the account's token
 
     public string Name { get { return Slug.Substring(Slug.LastIndexOf('/') + 1); } }
+    public string Org { get { return Slug.Substring(0, Slug.IndexOf('/')); } } // owner, top group or workspace: the address says it, no setup
     public string Site { get { return Kind == "github" ? "GitHub" : Kind == "gitlab" ? "GitLab" : "Bitbucket"; } }
 
     public abstract string Me();
@@ -336,10 +338,10 @@ abstract class Repo
     public abstract void Approve(Pr p);
     // Requests changes on the PR as the signed-in account, with no text of its own. False: the site has no API call for it.
     public virtual bool RequestChanges(Pr p) { return false; } // shortcut: GitLab documents none, Claude does it there
-
-    public static Repo Parse(string text)
     // Takes the PR out of draft: ready for review. False: the API cannot do it here, Claude does.
     public abstract bool Ready(Pr p);
+
+    public static Repo Parse(string text)
     {
         Uri u;
         if (!Uri.TryCreate((text ?? "").Trim(), UriKind.Absolute, out u) || (u.Scheme != "https" && u.Scheme != "http"))
@@ -523,8 +525,6 @@ class GitHubRepo : Repo
             { "event", "REQUEST_CHANGES" }, { "body", Claude.ChangesText } }); // GitHub wants a text
         return true;
     }
-}
-
 
     public override bool Ready(Pr p) // GraphQL only: REST has no call for it
     {
@@ -533,6 +533,8 @@ class GitHubRepo : Repo
         Query("mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { clientMutationId } }", id);
         return true;
     }
+}
+
 class GitLabRepo : Repo
 {
     public GitLabRepo() { Kind = "gitlab"; }
@@ -636,8 +638,6 @@ class GitLabRepo : Repo
 
     // 401 when GitLab will not let this account approve (already approved, or a password is required): Claude tries, then says why.
     public override void Approve(Pr p) { Api.Send("POST", Base + "/merge_requests/" + p.Number + "/approve", null); }
-}
-
 
     // GitLab's draft is its title's prefix. None found (an old WIP: one): Claude does it.
     public override bool Ready(Pr p)
@@ -649,6 +649,8 @@ class GitLabRepo : Repo
     }
 
     public static string Undraft(string title) { return Regex.Replace(title ?? "", @"^\s*((\[draft\]|\(draft\)|draft:)\s*)+", "", RegexOptions.IgnoreCase); }
+}
+
 class BitbucketRepo : Repo
 {
     public BitbucketRepo() { Kind = "bitbucket"; }
@@ -775,8 +777,6 @@ class BitbucketRepo : Repo
     public override void Approve(Pr p) { Api.Send("POST", Base + "/pullrequests/" + p.Number + "/approve", null); }
 
     public override bool RequestChanges(Pr p) { Api.Send("POST", Base + "/pullrequests/" + p.Number + "/request-changes", null); return true; }
-}
-
 
     public override bool Ready(Pr p)
     {
@@ -784,6 +784,8 @@ class BitbucketRepo : Repo
         Api.Send("PUT", pr, new Dictionary<string, object> { { "title", J.S(Api.Get(pr), "title") }, { "draft", false } }); // Bitbucket wants the title
         return true;
     }
+}
+
 // Logins: a token saved in settings for the host, git's saved login, the sign-in of GitHub CLI (gh) or GitLab CLI (glab).
 static class Auth
 {
@@ -1099,8 +1101,6 @@ static class Claude
         if (!J.B(o, "ok")) throw new InvalidOperationException(J.S(o, "message") ?? "Claude could not add you as a reviewer.");
     }
 
-    public const string ChangesText = "Changes requested: see my review comments.";
-
     public static void Ready(Repo r, Pr p)
     {
         string prompt = "Mark pull/merge request " + p.Ref() + " of " + r.Url + " (" + r.Site + ") ready for review, so it is no longer a draft: " + p.Url
@@ -1108,6 +1108,8 @@ static class Claude
         object o = Json(Ask(prompt, 10));
         if (!J.B(o, "ok")) throw new InvalidOperationException(J.S(o, "message") ?? "Claude could not mark it ready for review.");
     }
+
+    public const string ChangesText = "Changes requested: see my review comments.";
 
     public static void RequestChanges(Repo r, Pr p)
     {
@@ -1210,14 +1212,14 @@ static class Merger
             r => { Claude.Assign(r, p); return "Claude made you a reviewer of " + p.Repo + " " + p.Ref() + "."; });
     }
 
-    public static string Approve(Dictionary<string, HostAuth> hosts, Watch w, Pr p)
-    {
     public static string Ready(Dictionary<string, HostAuth> hosts, Watch w, Pr p)
     {
         return Act(hosts, w, p, r => r.Ready(p) ? p.Repo + " " + p.Ref() + " is ready for review." : null,
             r => { Claude.Ready(r, p); return "Claude marked " + p.Repo + " " + p.Ref() + " ready for review."; });
     }
 
+    public static string Approve(Dictionary<string, HostAuth> hosts, Watch w, Pr p)
+    {
         return Act(hosts, w, p, r => { r.Approve(p); return "You approved " + p.Repo + " " + p.Ref() + "."; },
             r => { Claude.Approve(r, p); return "Claude approved " + p.Repo + " " + p.Ref() + " for you."; });
     }
@@ -1757,6 +1759,13 @@ static class Look
         return (p.MyChanges || mine > DateTime.MinValue) && author <= mine;
     }
 
+    // Waits for you, as the stale popup sees it: yours when it is your turn, one you review while your review is awaited. Drafts never.
+    public static bool NeedsYou(Pr p)
+    {
+        string group = p.Group();
+        return p.State == "open" && !p.Draft && (group == "author" ? AuthorTurn(p) : group == "assigned" && !Reviewed(p));
+    }
+
     // The author has something to do: changes requested, approved (merge it), or someone spoke after the author's last word.
     public static bool AuthorTurn(Pr p)
     {
@@ -1977,8 +1986,10 @@ static class SelfTest
         check(a.Kind == "github" && a.Slug == "owner/repo" && a.Url == "https://github.com/owner/repo", "github url");
         // GitLab project paths travel as group%2Fproject: the legacy .NET 4.0 Uri would turn them back into slashes (404)
         check(WebRequest.Create("https://gitlab.com/api/v4/projects/group%2Fproject").RequestUri.AbsoluteUri.EndsWith("group%2Fproject"), "uri keeps %2F");
-        check(b.Kind == "gitlab" && b.Slug == "group/sub/project", "gitlab url");
+        check(b.Kind == "gitlab" && b.Slug == "group/sub/project" && b.Org == "group", "gitlab url");
         check(c.Kind == "bitbucket" && c.Slug == "ws/repo", "bitbucket url");
+        check(GitLabRepo.Undraft("Draft: [draft] Fix it") == "Fix it" && GitLabRepo.Undraft("(DRAFT)Fix draft: it") == "Fix draft: it"
+            && GitLabRepo.Undraft("Fix it") == "Fix it", "gitlab undraft");
         try { Repo.Parse("git@github.com:o/r.git"); fails.Add("ssh address accepted"); }
         catch (FormatException) { }
 
@@ -1988,8 +1999,6 @@ static class SelfTest
             + "\"author\":{\"login\":\"alice\",\"name\":\"Alice A\",\"avatarUrl\":\"https://x/a\"},\"assignees\":{\"nodes\":[]},\"reviewRequests\":{\"nodes\":[{\"requestedReviewer\":{\"login\":\"bob\"}}]},"
             + "\"latestOpinionatedReviews\":{\"nodes\":[{\"author\":{\"login\":\"carol\"},\"state\":\"APPROVED\"}]},"
             + "\"reviews\":{\"nodes\":[{\"author\":{\"login\":\"bob\"},\"state\":\"COMMENTED\",\"submittedAt\":\"2026-01-01T11:00:00Z\"}]},"
-        check(GitLabRepo.Undraft("Draft: [draft] Fix it") == "Fix it" && GitLabRepo.Undraft("(DRAFT)Fix draft: it") == "Fix draft: it"
-            && GitLabRepo.Undraft("Fix it") == "Fix it", "gitlab undraft");
             + "\"comments\":{\"nodes\":[{\"author\":{\"login\":\"alice\"},\"createdAt\":\"2026-01-01T11:30:00Z\"}]},"
             + "\"reviewThreads\":{\"nodes\":[{\"isResolved\":false,\"comments\":{\"nodes\":[{\"author\":{\"login\":\"bob\"},\"createdAt\":\"2026-01-01T11:10:00Z\","
             + "\"bodyText\":\"Typo\\n  here\",\"url\":\"u#r1\"}]}},{\"isResolved\":true,\"comments\":{\"nodes\":[]}}]},"
