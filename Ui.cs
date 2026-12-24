@@ -73,7 +73,7 @@ static class Ui
 {
     public static readonly SolidColorBrush Card = Hex("#161B22"), CardHover = Hex("#1C2330"), Rule = Hex("#262C36"), Edge = Hex("#30363D"),
         Text = Hex("#E6EDF3"), Sub = Hex("#8B949E"), Dim = Hex("#6E7681"), Accent = Hex("#D97757"), Green = Hex("#3FB950"), Yellow = Hex("#D29922"),
-        Red = Hex("#F85149"), White = Hex("#F0F6FC"), Purple = Hex("#A371F7"), Blue = Hex("#58A6FF"), PillBack = Hex("#21262D");
+        Red = Hex("#F85149"), White = Hex("#F0F6FC"), Purple = Hex("#A371F7"), Lit = Hex("#59D97757"), Blue = Hex("#58A6FF"), PillBack = Hex("#21262D");
     public static readonly FontFamily Icons = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), Mono = new FontFamily("Cascadia Mono, Consolas");
 
     public static Color Col(string hex) { return (Color)ColorConverter.ConvertFromString(hex); }
@@ -437,6 +437,7 @@ class MainWindow : Window
     List<string> orgs = new List<string>(); // see Orient
     string focus; // the organisation shown, as in orgs; null: all
     readonly WrapPanel orgBar = new WrapPanel { Margin = new Thickness(14, 10, 14, 0) };
+    readonly List<Action> marks = new List<Action>(); // one per row on screen: shows whether it is the last one acted on (see Touch)
     TextBox addBox, notesBox;
     readonly TextBox searchBox = new TextBox { FontSize = 12.5, Padding = new Thickness(8, 4, 30, 4) };
     readonly Grid searchBar = new Grid { Margin = new Thickness(14, 10, 14, 0) };
@@ -845,6 +846,7 @@ class MainWindow : Window
         gear.Content = showSettings ? "" : "";
         gear.ToolTip = showSettings ? "Back to the pull requests" : "Settings";
         list.Children.Clear();
+        marks.Clear();
         UpdateFooter();
         Orient();
         BuildOrgBar();
@@ -1030,6 +1032,14 @@ class MainWindow : Window
         Render();
     }
 
+    // Highlights p as the last one acted on, and the button used on it (as State.LastButton). In place: a menu may be open on the row.
+    void Touch(Pr p, string button = null)
+    {
+        state.LastPr = p.Key;
+        state.LastButton = button;
+        foreach (Action mark in marks) mark();
+    }
+
     UIElement Row(Pr p)
     {
         bool closed = p.State != "open", hidden = settings.Hidden.Contains(p.Key);
@@ -1061,6 +1071,7 @@ class MainWindow : Window
         title.TextTrimming = TextTrimming.CharacterEllipsis;
         title.ToolTip = p.Title + "\n" + p.Url;
         text.Children.Add(title);
+        Panel comments = null;
         var meta = new WrapPanel { Margin = new Thickness(0, 5, 0, 0) };
         Action<UIElement> add = e => { ((FrameworkElement)e).Margin = new Thickness(0, 0, 8, 2); meta.Children.Add(e); };
         add(Author(p));
@@ -1086,7 +1097,7 @@ class MainWindow : Window
         else
         {
             add(Meta("", Look.Age(now - p.Created), Ui.Sub, "Open for " + Look.Age(now - p.Created)));
-            var comments = Meta("", p.Unresolved.ToString(), p.Unresolved > 0 ? Ui.Yellow : Ui.Dim,
+            comments = Meta("", p.Unresolved.ToString(), p.Unresolved > 0 ? Ui.Yellow : Ui.Dim,
                 p.Unresolved + " unresolved comment" + (p.Unresolved == 1 ? "" : "s") + (p.Threads.Count > 0 ? ": click to read them" : ""));
             if (p.Threads.Count > 0)
             {
@@ -1110,6 +1121,7 @@ class MainWindow : Window
         Button link = null;
         link = IconButton("", "Copy link", delegate
         {
+            Touch(p, "link");
             if (!CopyLink(p)) return;
             link.Content = "";
             var back = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
@@ -1120,11 +1132,23 @@ class MainWindow : Window
         right.Children.Add(link);
         Review review;
         if (!state.Reviews.TryGetValue(p.Key, out review)) review = null;
-        if (review != null) right.Children.Add(AgentIcon(p, review));
+        Button agent = review == null ? null : AgentIcon(p, review);
+        if (agent != null) right.Children.Add(agent);
         if (closed) right.Children.Add(IconButton("", "Remove", delegate { state.Closed.Remove(p); App.SaveState(state); Render(); }));
         card.Child = grid;
-        card.MouseEnter += delegate { card.Background = Ui.CardHover; link.Visibility = Visibility.Visible; };
-        card.MouseLeave += delegate { card.Background = Ui.Card; link.Visibility = Visibility.Hidden; };
+        Action mark = () =>
+        {
+            string button = state.LastPr == p.Key ? state.LastButton : null;
+            card.BorderBrush = state.LastPr == p.Key ? Ui.Accent : Ui.Rule;
+            link.Background = button == "link" ? Ui.Lit : Brushes.Transparent;
+            link.Visibility = button == "link" || card.IsMouseOver ? Visibility.Visible : Visibility.Hidden;
+            if (comments != null) comments.Background = button == "comments" ? Ui.Lit : Brushes.Transparent;
+            if (agent != null) agent.Background = button == "report" ? Ui.Lit : Brushes.Transparent;
+        };
+        marks.Add(mark);
+        mark();
+        card.MouseEnter += delegate { card.Background = Ui.CardHover; mark(); };
+        card.MouseLeave += delegate { card.Background = Ui.Card; mark(); };
         card.MouseLeftButtonUp += delegate { OpenPr(p); };
         var menu = new ContextMenu();
         Action<string, Action> item = (header, act) =>
@@ -1170,7 +1194,7 @@ class MainWindow : Window
         bool muted = settings.Muted.Contains(p.Key);
         // Drafts and hidden ones are muted by design.
         if (!closed && p.Group() == "unassigned" && !p.Draft && !hidden) item(muted ? "Unmute notifications" : "Mute notifications", () => Mark(settings.Muted, p, !muted));
-        menu.Opened += delegate { menuOpen = true; };
+        menu.Opened += delegate { menuOpen = true; Touch(p); };
         menu.Closed += delegate { menuOpen = false; };
         card.ContextMenu = menu;
         return card;
@@ -1186,7 +1210,7 @@ class MainWindow : Window
     static readonly Dictionary<string, BitmapImage> avatars = new Dictionary<string, BitmapImage>();
 
     // The author's picture, or their name; on the user's own pull requests, its reviewers instead: they know who wrote it.
-    static UIElement Author(Pr p)
+    UIElement Author(Pr p)
     {
         if (!p.IsAuthor)
         {
@@ -1207,10 +1231,9 @@ class MainWindow : Window
     }
 
     // A person's picture, or their name when they have none or it does not load. verdict: the ring's (and name's) color, or null.
-    static UIElement Face(string name, string avatar, string tip, Brush verdict)
+    UIElement Face(string name, string avatar, string tip, Brush verdict)
     {
         var box = new Border { ToolTip = tip, Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Center };
-        Action asName = () => box.Child = new TextBlock { Text = name, FontSize = 11.5, Foreground = verdict ?? Ui.Sub, MaxWidth = 140, TextTrimming = TextTrimming.CharacterEllipsis };
         BitmapImage image = null;
         Uri uri;
         // http(s) only: a file or UNC address from the server would make Windows open it, or send the user's credentials to it
@@ -1223,11 +1246,20 @@ class MainWindow : Window
             image.DecodePixelWidth = 32;
             image.EndInit();
             avatars[avatar] = image;
+            // Once per picture, never per row: the cached picture would keep every row ever drawn in memory.
+            EventHandler<ExceptionEventArgs> failed = delegate
+            {
+                avatars[avatar] = null;
+                Dispatcher.BeginInvoke(new Action(() => { if (!showSettings && !menuOpen) Render(); })); // else the next Render shows the name
+            };
+            image.DownloadFailed += failed;
+            image.DecodeFailed += failed;
         }
-        if (image == null) { asName(); return box; }
-        EventHandler<ExceptionEventArgs> failed = delegate { avatars[avatar] = null; asName(); };
-        image.DownloadFailed += failed;
-        image.DecodeFailed += failed;
+        if (image == null)
+        {
+            box.Child = new TextBlock { Text = name, FontSize = 11.5, Foreground = verdict ?? Ui.Sub, MaxWidth = 140, TextTrimming = TextTrimming.CharacterEllipsis };
+            return box;
+        }
         box.Child = new Ellipse { Width = 16, Height = 16, Fill = new ImageBrush(image), Stroke = verdict ?? Ui.Edge, StrokeThickness = verdict == null ? 1 : 1.5 };
         return box;
     }
@@ -1242,7 +1274,7 @@ class MainWindow : Window
         return pill;
     }
 
-    static FrameworkElement Meta(string glyph, string text, Brush color, string tip)
+    static Panel Meta(string glyph, string text, Brush color, string tip)
     {
         var s = new StackPanel { Orientation = Orientation.Horizontal, ToolTip = tip, Background = Brushes.Transparent };
         var g = Ui.Glyph(glyph, 10.5, color);
@@ -1273,6 +1305,7 @@ class MainWindow : Window
     // the pull request at that comment. Polls do not redraw the list while it is open (menuOpen).
     void ShowThreads(Pr p, FrameworkElement card)
     {
+        Touch(p, "comments");
         Popup popup = null;
         var rows = new StackPanel();
         foreach (Comment c in p.Threads)
@@ -1313,6 +1346,7 @@ class MainWindow : Window
 
     void OpenPr(Pr p)
     {
+        Touch(p);
         Task.Run(() => Browser.Open(p)).ContinueWith(t =>
         {
             if (t.IsFaulted) footer.Text = "Could not open " + p.Url + ": " + t.Exception.InnerException.Message;
@@ -1463,10 +1497,24 @@ class MainWindow : Window
 
     void ShowReview(Pr p, Review v)
     {
+        Touch(p, "report");
         Task.Run(() => Reviewer.Show(v)).ContinueWith(t =>
         {
             if (t.IsFaulted || !t.Result) footer.Text = "Could not bring Claude's window for " + p.Repo + " " + p.Ref() + " forward.";
         }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    void CloseReview(Pr p, Review v)
+    {
+        if (!Reviewer.Close(v))
+        {
+            footer.Text = "Could not close Claude's report on " + p.Repo + " " + p.Ref() + (v.Status == "busy" || v.Status == "waiting" ? ": it is working again." : ".");
+            return;
+        }
+        state.Reviews.Remove(p.Key);
+        App.SaveState(state);
+        if (state.Reviews.Count == 0) reviewTimer.Stop();
+        Render();
     }
 
     // Follows the Claude sessions reviewing PRs: their icon changes when one finishes, and goes when its window closes.
@@ -1487,11 +1535,12 @@ class MainWindow : Window
         if (!showSettings && !menuOpen) Render();
     }
 
-    // Spins while Claude works on its review (yellow when it waits for you), a check mark once done. Click: its window.
-    FrameworkElement AgentIcon(Pr p, Review v)
+    // Spins while Claude works on its review (yellow when it waits for you), a check mark once done. Click: its window. Right-click on
+    // the check mark: close it; before that, the row's own menu.
+    Button AgentIcon(Pr p, Review v)
     {
         bool done = v.Worked && v.Status == "idle";
-        var b = IconButton("", done ? "Claude is done: click to see its report"
+        var b = IconButton("", done ? "Claude is done: click to see its report, right-click to close it"
             : v.Status == "waiting" ? "Claude waits for you (a permission or a question): click to see it"
             : "Claude is " + Doing(v.Job) + " this pull request: click to see it",
             () => ShowReview(p, v));
@@ -1502,6 +1551,16 @@ class MainWindow : Window
             glyph.RenderTransformOrigin = new Point(0.5, 0.5);
             glyph.RenderTransform = spin;
             spin.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(0, 360, TimeSpan.FromSeconds(1.6)) { RepeatBehavior = RepeatBehavior.Forever });
+        }
+        else
+        {
+            var close = new MenuItem { Header = "Close report" };
+            close.Click += delegate { CloseReview(p, v); };
+            var menu = new ContextMenu();
+            menu.Items.Add(close);
+            menu.Opened += delegate { menuOpen = true; Touch(p, "report"); };
+            menu.Closed += delegate { menuOpen = false; };
+            b.ContextMenu = menu;
         }
         b.Content = glyph;
         return b;

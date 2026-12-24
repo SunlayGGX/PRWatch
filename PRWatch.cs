@@ -110,6 +110,7 @@ class State
     public List<string> NeedAccess = new List<string>(); // watched URLs whose last poll failed for lack of access
     public DateTime LastUpdateCheck;
     public Dictionary<string, Review> Reviews = new Dictionary<string, Review>(); // per Pr.Key: the Claude session reviewing it
+    public string LastPr, LastButton; // highlighted: Pr.Key of the last one acted on, and its button used (link, comments or report) or null
 }
 
 static class App
@@ -1524,6 +1525,24 @@ static class Reviewer
     // Over: its session was seen and is gone (a few checks in a row, files are rewritten), or never showed up within 3 minutes.
     public static bool Over(Review v) { return v.Status == null && (v.Worked ? v.Misses >= 3 : DateTime.UtcNow - v.Started > TimeSpan.FromMinutes(3)); }
 
+    // Ends a session that is done, which closes its tab or window. False when it is not idle (it may have been given more work) or
+    // cannot be reached.
+    public static bool Close(Review v)
+    {
+        Update(v);
+        if (v.Status != "idle") return false;
+        try
+        {
+            using (Process p = Process.GetProcessById(v.Pid))
+                return p.ProcessName.ToLowerInvariant() == "claude" // a file left by a crash may name a process id reused since
+                    && TerminateProcess(p.Handle, 0); // not Kill: Windows Terminal keeps the tab open unless the exit code is 0
+        }
+        catch (ArgumentException) { return false; } // ended meanwhile
+        catch (InvalidOperationException) { return false; }
+        catch (Win32Exception) { return false; } // runs as administrator
+    }
+
+    [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr process, uint exitCode);
     [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
     [DllImport("kernel32.dll")] static extern bool FreeConsole();
     [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
