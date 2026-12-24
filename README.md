@@ -39,7 +39,8 @@ which one needs you.
     console (your default terminal), in that clone when one is known, else in PR Watch's data folder.
   While it runs, the row shows a spinning icon (yellow: Claude waits for you), then a green check when the review is done; PR
   Watch reads this from Claude Code's session list (`~\.claude\sessions`). Click the icon, or **Right-click > See agent report**,
-  to bring its window or tab forward. The icon goes when the session ends.
+  to bring its window or tab forward. **Right-click the green check > Close report** ends the session and closes its tab. The icon
+  goes when the session ends.
 - **Right-click > Ask Claude to fix the comments** (pull requests you wrote) opens the same kind of session, which works through the
   review comments: it checks out the branch in your clone (and stops to ask if the clone has uncommitted changes), investigates
   each open comment, fixes what needs fixing, runs the tests, and reports what it did per comment. It commits, pushes, replies to
@@ -56,6 +57,8 @@ which one needs you.
   and rules first, through its MCP connector or API, else in the browser, and asks you when it can't tell. Without a board,
   nothing changes.
 - **Right-click > Copy link**, or the chain button that shows when you point at a pull request, copies its link.
+- The last pull request you acted on (opened, right-clicked, its report or comments read...) has an orange border, and the button
+  you used on it is tinted. Remembered across restarts.
 - **Right-click > Hide PR** moves a pull request to a *Hidden* subgroup at the bottom of its group, folded until you click it.
   **Right-click > Unhide** brings it back. Hidden pull requests are remembered across restarts.
 - **Search** (Ctrl+F) filters by title, branch, repository, number, author or reviewer, case ignored. A space means OR
@@ -180,7 +183,7 @@ the defaults). A release is tagged `v<version>` and carries `PRWatchSetup.exe` a
 Other switches: `PRWatch.exe /poll <url>` prints what one repository reads as (output redirected), `PRWatch.exe /demo <folder>`
 draws the panel with sample data to `panel.png` and `settings.png`.
 
-## Limits (0.4.0)
+## Limits (0.5.0)
 
 - Bitbucket Server / Data Center is not read through its API (Claude can read it).
 - First 50 open pull requests per GitHub repository, 100 per GitLab project.
