@@ -963,13 +963,17 @@ class MainWindow : Window
         list.Children.Add(box);
     }
 
+    // Each tab folds its groups on its own: the key of a group or subgroup in settings.Collapsed or showHidden. All: the bare key.
+    string FoldKey(string key) { return focus == null ? key : focus.ToLowerInvariant() + "/" + key; }
+
     void AddGroup(string key, string name, IEnumerable<Pr> items)
     {
         List<Pr> all = items.ToList();
         List<Pr> hidden = all.Where(p => settings.Hidden.Contains(p.Key)).ToList();
         List<Pr> drafts = all.Except(hidden).Where(p => p.Draft).ToList(); // a hidden draft stays in Hidden
         List<Pr> prs = all.Except(hidden).Except(drafts).ToList();
-        bool collapsed = settings.Collapsed.Contains(key);
+        string fold = FoldKey(key);
+        bool collapsed = settings.Collapsed.Contains(fold);
         var head = new Grid { Margin = new Thickness(2, list.Children.Count == 0 ? 8 : 16, 2, 8), Background = Brushes.Transparent, Cursor = Cursors.Hand };
         head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -996,7 +1000,7 @@ class MainWindow : Window
         }
         head.MouseLeftButtonUp += delegate
         {
-            if (collapsed) settings.Collapsed.Remove(key); else settings.Collapsed.Add(key);
+            if (collapsed) settings.Collapsed.Remove(fold); else settings.Collapsed.Add(fold);
             App.SaveSettings(settings);
             Render();
         };
@@ -1015,11 +1019,12 @@ class MainWindow : Window
         Fold(key, "Hidden", "Pull requests you hid. Right-click one to unhide it.", hidden);
     }
 
-    // A folded subgroup at the bottom of a group, closed at every start. open: its key in showHidden.
-    void Fold(string open, string name, string tip, List<Pr> prs)
+    // A folded subgroup at the bottom of a group, closed at every start. key: its own, before FoldKey.
+    void Fold(string key, string name, string tip, List<Pr> prs)
     {
         if (prs.Count == 0) return;
-        bool show = showHidden.Contains(open);
+        string fold = FoldKey(key);
+        bool show = showHidden.Contains(fold);
         var sub = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4, 2, 0, 6), Background = Brushes.Transparent,
             Cursor = Cursors.Hand, ToolTip = tip };
         var arrow = Ui.Glyph(show ? "" : "", 8, Ui.Dim);
@@ -1032,10 +1037,10 @@ class MainWindow : Window
         sub.Children.Add(count);
         sub.MouseLeftButtonUp += delegate
         {
-            if (show) showHidden.Remove(open); else showHidden.Add(open);
+            if (show) showHidden.Remove(fold); else showHidden.Add(fold);
             Render();
         };
-        if (open == "author drafts") SyncMenu(sub, prs);
+        if (key == "author drafts") SyncMenu(sub, prs);
         list.Children.Add(sub);
         if (show) foreach (Pr p in prs) list.Children.Add(Row(p));
     }
