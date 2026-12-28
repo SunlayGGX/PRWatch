@@ -439,7 +439,7 @@ class MainWindow : Window
     readonly WrapPanel orgBar = new WrapPanel { Margin = new Thickness(14, 10, 14, 0) };
     readonly List<Action> marks = new List<Action>(); // one per row on screen: shows whether it is the last one acted on (see Touch)
     TextBox addBox, notesBox;
-    readonly TextBox searchBox = new TextBox { FontSize = 12.5, Padding = new Thickness(8, 4, 30, 4) };
+    readonly TextBox searchBox = new TextBox { FontSize = 12.5, Padding = new Thickness(8, 4, 52, 4) }; // right: the cross and the (i)
     readonly Grid searchBar = new Grid { Margin = new Thickness(14, 10, 14, 0) };
 
     // demo: given data, nothing read, polled, saved or shown (see Demo).
@@ -502,18 +502,31 @@ class MainWindow : Window
         var searchHint = Ui.T("Search title, branch, reviewer…", 12.5, Ui.Dim);
         searchHint.Margin = new Thickness(10, 0, 0, 0);
         searchHint.IsHitTestVisible = false;
-        searchBox.TextChanged += delegate { searchHint.Visibility = searchBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed; Render(); };
+        var clear = IconButton("\uE894", "Clear (Esc)", delegate { searchBox.Clear(); searchBox.Focus(); });
+        clear.Width = clear.Height = 22;
+        clear.FontSize = 10;
+        clear.Margin = new Thickness(0, 0, 26, 0);
+        clear.HorizontalAlignment = HorizontalAlignment.Right;
+        clear.Visibility = Visibility.Collapsed;
+        searchBox.TextChanged += delegate
+        {
+            bool empty = searchBox.Text.Length == 0;
+            searchHint.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+            clear.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
+            Render();
+        };
         searchBox.KeyDown += (s, e) => { if (e.Key == Key.Escape) searchBox.Clear(); };
         // The rules on an (i), not on the box: a tooltip on the box would cover the results while typing (it shows on focus too).
         var searchRules = Ui.Info("Finds pull requests by title, branch, repository, number, author or reviewer. Case is ignored.\n\n"
             + "A space means OR: fix login shows those that contain fix, or login.\n\n"
             + "A comma means AND: fix,login shows those that contain both. It goes first: fix,login sam is fix and login, or sam.\n\n"
             + "In \"double\" or 'single' quotes, spaces and commas are kept: \"fix login\" shows only those that contain fix login, as written.\n\n"
-            + "Ctrl+F to search, Esc to clear.");
+            + "Ctrl+F to search, Esc or the cross to clear.");
         searchRules.Margin = new Thickness(0, 0, 10, 0);
         searchRules.HorizontalAlignment = HorizontalAlignment.Right;
         searchBar.Children.Add(searchBox);
         searchBar.Children.Add(searchHint);
+        searchBar.Children.Add(clear);
         searchBar.Children.Add(searchRules);
         DockPanel.SetDock(orgBar, Dock.Top);
         dock.Children.Add(orgBar);

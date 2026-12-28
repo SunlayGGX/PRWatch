@@ -70,7 +70,7 @@ which one needs you.
   **Right-click > Unhide** brings it back. Hidden pull requests are remembered across restarts.
 - **Search** (Ctrl+F) filters by title, branch, repository, number, author or reviewer, case ignored. A space means OR
   (`fix login`: fix or login), a comma AND, which goes first (`fix,login sam`: fix and login, or sam). In `"double"` or
-  `'single'` quotes spaces and commas are kept (`"fix login"`, as written). Esc clears.
+  `'single'` quotes spaces and commas are kept (`"fix login"`, as written). Esc or the cross clears.
 - **Organisations**: repositories are grouped by the owner, group or workspace in their address (`github.com/acme/web`: acme; the
   same name on two sites is one organisation). With two or more, tabs above the search show *All* or one of them, each with the
   number of pull requests waiting for you there, and **Ctrl+Tab** goes to the next. The tab only filters the panel: every
