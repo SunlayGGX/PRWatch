@@ -62,6 +62,7 @@ h1 .hl { color: var(--green); white-space: nowrap; }
 .shots .front { right: 40px; top: 0; z-index: 2; }
 .shots .back { right: 250px; top: 60px; opacity: .55; transform: rotate(-4deg) scale(.92); }
 
+.wide { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 14px; margin: 0 0 24px; }
 section { padding: 70px 0; border-top: 1px solid var(--line); }
 h2 { font-size: clamp(1.7rem, 3vw, 2.3rem); letter-spacing: -.025em; margin: 0 0 .3em; }
 .intro { color: var(--soft); max-width: 46em; margin: 0 0 2.2em; }
@@ -106,6 +107,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
     <div class="nav-links">
       <a href="#groups">Groups</a>
       <a href="#icons">Icons</a>
+      <a href="#viewer">Viewer</a>
       <a href="#popups">Popups</a>
       <a href="#review">Right-click</a>
       <a href="#access">Access</a>
@@ -125,7 +127,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
         <a class="btn primary" href="https://github.com/SunlayGGX/PRWatch/releases/latest/download/PRWatchSetup.exe">Download for Windows</a>
         <a class="btn ghost" href="https://github.com/SunlayGGX/PRWatch">View the source</a>
       </div>
-      <p class="meta"><span class="tag">v0.7.0</span><span>Windows 10 / 11</span><span>Free</span><span>About 200 KB</span><span>Updates itself</span></p>
+      <p class="meta"><span class="tag">v1.0.0</span><span>Windows 10 / 11</span><span>Free</span><span>About 700 KB</span><span>Updates itself</span></p>
     </div>
     <div class="shots" aria-label="Screenshots">
       <img class="back" src="settings.png" alt="PR Watch settings: watched repositories, popups, check intervals">
@@ -136,7 +138,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
 
 <section id="groups"><div class="wrap">
   <h2>Four groups, one glance</h2>
-  <p class="intro">Each pull request shows its title, its author's picture (or name; on yours, its reviewers', ringed green once they approve and red when they request changes), repository and number, its branch and target, how long it has been open, its unresolved comments and its review state: approved, changes requested or not reviewed. Click the comments count to list the open threads and jump to one. Click a pull request: PR Watch brings forward the browser tab already showing it, or opens a new one.</p>
+  <p class="intro">Each pull request shows its title, its author's picture (or name; on yours, its reviewers', ringed green once they approve and red when they request changes), repository and number, its branch and target, how long it has been open, its unresolved comments and its review state: approved, changes requested, commented or not reviewed. Click the comments count to list the open threads and jump to one. Click a pull request: PR Watch brings forward the browser tab already showing it, or opens a new one. Ctrl+click opens it in the <a href="#viewer">PR viewer</a>.</p>
   <div class="grid">
     <div class="card"><h3>Author</h3><p>What you wrote, ready-to-merge first. The dot says whether reviewers approved, asked for changes, or have not looked yet.</p></div>
     <div class="card"><h3>Assigned</h3><p>What you review. White until you approve, comment or request changes; white again when the author answers you.</p></div>
@@ -163,6 +165,20 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
   </div>
 </div></section>
 
+<section id="viewer"><div class="wrap">
+  <h2>Review it without opening the site</h2>
+  <p class="intro">Ctrl+click a pull request: it opens in its own window, with its changes, its comments and Claude's report together. Prefer that to the site? One setting makes it the plain click. It works with an API login, on GitHub, GitLab and Bitbucket.</p>
+  <img class="wide" src="viewer.png" alt="PR viewer: the tree of files on the left, a change with a comment under its line on the right">
+  <div class="grid">
+    <div class="card"><h3>See what is left</h3><p>Check a file, or a single change, as viewed: it leaves <i>To view</i> for <i>Viewed</i>. New commits bring back only what they changed.</p></div>
+    <div class="card"><h3>Was my comment handled?</h3><p>Each comment says whether the code around it changed since it was written, and shows that change right under it. Then resolve it, or reply.</p></div>
+    <div class="card"><h3>Comment, then push</h3><p>On a line, several or the whole pull request, with suggestions. They wait on your PC until you click <i>Push</i>, or go at once: a switch decides.</p></div>
+    <div class="card"><h3>Claude's report, point by point</h3><p>Each finding is a card on its line. Choose <i>Fix</i>, <i>Ignore</i> or <i>Explain</i>, say how or why, and send it all to the session that wrote it. Or ask for the next version of the report. Its verdict shows at the top.</p></div>
+    <div class="card"><h3>Ask about anything</h3><p>Right-click some lines, or a comment's <i>Ask Claude…</i>: a private chat opens right there. Nothing of it goes on the site, unless you post the answer it wrote for you.</p></div>
+    <div class="card"><h3>Reviewers and pipeline</h3><p>Who approved, commented or has not looked yet, and each step of the pipeline. Click a failed one to read its log where it went wrong, or hand it to Claude.</p></div>
+  </div>
+</div></section>
+
 <section id="popups"><div class="wrap">
   <h2>Popups that matter, not noise</h2>
   <p class="intro">Each one can be switched off in the settings, and there is a master switch for all Windows popups. One pull request pops up at most once every 30 minutes; what happens meanwhile waits for the next one.</p>
@@ -185,10 +201,10 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
   <div class="grid">
     <div class="card"><h3>Assign to me</h3><p>On a pull request nobody reviews yet: PR Watch adds you as a reviewer (as assignee where GitHub will not let you request your own review), and it moves to <i>Assigned</i>.</p></div>
     <div class="card"><h3>Approve or request changes</h3><p>On someone else's pull request: a dialog names it, so no single misclick approves or requests anything. Tick <i>With Claude</i> and a Claude Code session writes the review's text from your comments (checking they were addressed before it approves) and submits it once you agree; leave it unticked and PR Watch does it at once through the site's API, with no text. Prefer the menu? Settings &gt; Reviews &gt; <i>Menu</i> makes them submenus.</p></div>
-    <div class="card"><h3>Mark ready for review</h3><p>On a draft you wrote: PR Watch takes it out of draft through the site's API (Claude does it when your login may not), and it leaves the <i>Drafts</i> row.</p></div>
+    <div class="card"><h3>Mark ready for review, or as draft</h3><p>On a pull request you wrote: PR Watch takes it out of draft, or makes it one, through the site's API (Claude does it when your login may not).</p></div>
     <div class="card"><h3>Ask Claude to review</h3><p>Opens a Claude Code session that reviews the pull request and reports to you there; it posts nothing unless you ask it to. Pick its effort and what it should focus on in Settings; the effort applies to that session only.
       When Claude Launcher runs and one of its projects is a clone of the repository, the session opens as a tab of that project's window and reads the change in the clone.</p></div>
-    <div class="card"><h3>Ask Claude to fix the comments</h3><p>On a pull request you wrote: a Claude Code session checks out its branch in your clone, investigates each open review comment, fixes what needs fixing, runs the tests and tells you what it did for each one. It commits, pushes and replies only when you ask it to.</p></div>
+    <div class="card"><h3>Ask Claude to fix the comments</h3><p>On a pull request you wrote: a Claude Code session checks out its branch in your clone, investigates each open review comment, fixes what needs fixing, runs the tests and tells you what it did for each one. It commits, pushes and replies only when you ask it to; a setting lets it answer the ones it does not fix.</p></div>
     <div class="card"><h3>Ask Claude to resolve conflicts</h3><p>On a pull request you wrote that has conflicts: a Claude Code session merges its target branch into it in your clone, resolves each conflict keeping what both sides meant, runs the tests and commits the merge. It pushes only when you ask it to.</p></div>
     <div class="card"><h3>Sync to target branch</h3><p>Each row says how many commits it is behind. Merge the target branch into one of your pull requests, all of them (right-click <i>Author</i>) or your drafts (right-click <i>Drafts</i>), waterfalls from the root up. Through GitHub's API; one Claude session does all the others. Conflicts are skipped.</p></div>
     <div class="card"><h3>Your board moves too</h3><p>Give a repository its Jira, Trello or other board (Settings, <i>Board…</i>) and every Claude session also moves the pull request's ticket: back to work when changes are requested, back to review once fixes are pushed, on to Testing after the merge. Claude learns the board's transitions and rules first, through its connector, its API or the browser.</p></div>
@@ -219,7 +235,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
         <li><b>Note:</b> <code>PR Watch</code>. <b>Expiration:</b> your choice.</li>
         <li><b>Scopes:</b> <code>repo</code> only (its sub-boxes tick with it). Nothing else.</li>
         <li><b>Single sign-on:</b> <i>Configure SSO</i> next to the token, then <i>Authorize</i>.</li>
-        <li><b>Fine-grained instead:</b> your repositories; <i>Pull requests</i> and <i>Contents</i> Read and write; <i>Commit statuses</i> and <i>Checks</i> Read-only. Your organization may have to approve it.</li>
+        <li><b>Fine-grained instead:</b> your repositories; <i>Pull requests</i> and <i>Contents</i> Read and write; <i>Commit statuses</i>, <i>Checks</i> and <i>Actions</i> Read-only. Your organization may have to approve it.</li>
       </ul></div>
     <div class="card"><h3>GitLab</h3>
       <p>Avatar &gt; Edit profile &gt; Personal access tokens &gt; Add new token. On your own server, the same page there.</p>
@@ -232,7 +248,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
       <p>Atlassian account settings &gt; Security &gt; API tokens &gt; <i>Create API token with scopes</i>. App: Bitbucket.</p>
       <ul>
         <li><b>Name:</b> <code>PR Watch</code>. <b>Expiry:</b> up to a year.</li>
-        <li><b>Scopes,</b> these five only: <code>read:user:bitbucket</code>, <code>read:repository:bitbucket</code>, <code>write:repository:bitbucket</code>, <code>read:pullrequest:bitbucket</code>, <code>write:pullrequest:bitbucket</code>.</li>
+        <li><b>Scopes,</b> these six only: <code>read:user:bitbucket</code>, <code>read:repository:bitbucket</code>, <code>write:repository:bitbucket</code>, <code>read:pipeline:bitbucket</code>, <code>read:pullrequest:bitbucket</code>, <code>write:pullrequest:bitbucket</code>.</li>
         <li>Enter it with the <b>email</b> of your Atlassian account.</li>
       </ul></div>
   </div>
@@ -249,7 +265,7 @@ footer { padding: 40px 0 60px; border-top: 1px solid var(--line); color: var(--s
 </div></section>
 
 <div class="wrap"><footer>
-  <span>PR Watch 0.7.0 · by SunlayGGX</span>
+  <span>PR Watch 1.0.0 · by SunlayGGX</span>
   <span><a href="https://github.com/SunlayGGX/PRWatch/releases">Releases</a> · <a href="https://github.com/SunlayGGX/PRWatch/issues">Issues</a></span>
 </footer></div>
 </body>
