@@ -44,6 +44,7 @@ class Pr
     public string Key, Watch, Kind, Repo, Url, Title, Source, Target, Author, AuthorName, Avatar, Me, MergeMethod; // Avatar: the author's picture URL, or null
     public string State = "open", Ci = "none"; // State: open, merged, declined. Ci (latest commit): success, pending, failed, none
     public int Number, Unresolved;
+    public int Behind = -1; // commits its target branch has and its own does not; -1: unknown
     public DateTime Created, Updated, ClosedAt;
     public bool Draft, SameRepo = true, IsAuthor, IsReviewer, HasReviewers, Approved, ChangesRequested, MyApproved, MyChanges, Conflicts, Mergeable;
     public List<Ev> Events = new List<Ev>();
@@ -225,6 +226,8 @@ static class J
         return v is int ? (int)v : v is long ? (int)(long)v : v is decimal ? (int)(decimal)v : 0;
     }
 
+    public static int Count(object o, string path) { return At(o, path) == null ? -1 : I(o, path); } // -1: not told
+
     public static IEnumerable<object> L(object o, string path) { return ((path == null ? o : At(o, path)) as object[]) ?? new object[0]; }
 
     public static DateTime T(object o, string path) { return Time(S(o, path)); }
@@ -341,6 +344,11 @@ abstract class Repo
     public virtual bool RequestChanges(Pr p) { return false; } // shortcut: GitLab documents none, Claude does it there
     // Takes the PR out of draft: ready for review. False: the API cannot do it here, Claude does.
     public abstract bool Ready(Pr p);
+    // Whether the API can merge a PR's target branch into its own branch. Not GitLab (it only rebases, which rewrites the branch) nor
+    // Bitbucket Cloud (its Sync button has no public call): Claude does it there.
+    public virtual bool CanSync { get { return false; } }
+    // Does it, back once the branch is up to date. False: it already was.
+    public virtual bool Sync(Pr p) { throw new NotSupportedException(); }
 
     public static Repo Parse(string text)
     {
@@ -409,14 +417,15 @@ class GitHubRepo : Repo
   } } } }";
 
     // id: a node id, as $id. GitHub ignores the variables a query does not declare.
-    object Query(string query, string id = null)
+    // partial: what could be read is enough.
+    object Query(string query, string id = null, bool partial = false)
     {
         string owner = Slug.Split('/')[0];
         object o = Api.Send("POST", Graph, new Dictionary<string, object> {
             { "query", query }, { "variables", new Dictionary<string, object> { { "owner", owner }, { "name", Name }, { "id", id } } } });
         object error = J.L(o, "errors").FirstOrDefault();
         string type = J.S(error, "type"); // FORBIDDEN: the token may not, so Claude can take over
-        if (error != null) throw new ApiException(type == "NOT_FOUND" ? 404 : type == "FORBIDDEN" ? 403 : 400, J.S(error, "message"));
+        if (error != null && !partial) throw new ApiException(type == "NOT_FOUND" ? 404 : type == "FORBIDDEN" ? 403 : 400, J.S(error, "message"));
         return J.At(o, "data");
     }
 
@@ -426,7 +435,42 @@ class GitHubRepo : Repo
     {
         object repo = J.At(Query(PrQuery), "repository");
         string method = J.S(repo, "viewerDefaultMergeMethod");
-        return J.L(repo, "pullRequests.nodes").Select(n => Read(n, me, method)).ToList(); // shortcut: 50 most recently updated only
+        List<Pr> open = J.L(repo, "pullRequests.nodes").Select(n => Read(n, me, method)).ToList(); // shortcut: 50 most recently updated only
+        ReadBehind(open);
+        return open;
+    }
+
+    // In a second call for all of them: the first cannot compare with a branch it does not know yet. refs/pull: finds a fork's too.
+    void ReadBehind(List<Pr> prs)
+    {
+        if (prs.Count == 0) return;
+        try
+        {
+            object data = Query("query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { " + string.Join(" ", prs.Select(p =>
+                string.Format(CultureInfo.InvariantCulture, "p{0}: pullRequest(number: {0}) {{ baseRef {{ compare(headRef: \"refs/pull/{0}/head\") {{ behindBy }} }} }}", p.Number))) + " } }", null, true);
+            foreach (Pr p in prs) p.Behind = J.Count(data, "repository.p" + p.Number.ToString(CultureInfo.InvariantCulture) + ".baseRef.compare.behindBy");
+        }
+        catch (ApiException) { } // unknown: the pull requests still show
+    }
+
+    public override bool CanSync { get { return true; } }
+
+    public override bool Sync(Pr p)
+    {
+        Func<int> behind = () =>
+        {
+            Pr now = NewPr(p.Number);
+            ReadBehind(new List<Pr> { now });
+            return now.Behind;
+        };
+        if (behind() == 0) return false;
+        Api.Send("PUT", Rest + "/repos/" + Slug + "/pulls/" + p.Number + "/update-branch", new Dictionary<string, object>());
+        for (int i = 0; i < 15; i++) // GitHub does it in the background; a pull request on top of this one needs the result
+        {
+            Thread.Sleep(2000);
+            if (behind() == 0) return true;
+        }
+        throw new ApiException(0, "GitHub accepted it but was not done after 30 seconds.");
     }
 
     public Pr Read(object n, string me, string method)
@@ -599,9 +643,11 @@ class GitLabRepo : Repo
             }
         }
         p.Place(me);
+        if (p.Group() == null) return p; // not shown
+        object one = Api.Get(mr + "?include_diverged_commits_count=true");
+        p.Behind = J.Count(one, "diverged_commits_count");
         if (p.IsAuthor && p.Approved && !p.ChangesRequested) // CI and mergeability only matter for the author's approved MRs
         {
-            object one = Api.Get(mr);
             string status = J.S(one, "head_pipeline.status");
             p.Ci = Ci(status != null, status == "failed" || status == "canceled", status != "success" && status != "skipped" && status != "manual");
             p.Conflicts = J.B(one, "has_conflicts");
@@ -654,6 +700,7 @@ class GitLabRepo : Repo
 
 class BitbucketRepo : Repo
 {
+    public const int MaxBehind = 500; // counted 100 per call: this many or more
     public BitbucketRepo() { Kind = "bitbucket"; }
     string Base { get { return "https://api.bitbucket.org/2.0/repositories/" + Slug; } }
 
@@ -723,6 +770,13 @@ class BitbucketRepo : Repo
             p.Events.Add(Event(J.S(c, "user.uuid"), J.S(c, "user.display_name"), "comment", J.T(c, "created_on")));
         }
         p.Place(me);
+        if (p.Group() != null)
+            try
+            {
+                p.Behind = Pages(Base + "/commits?pagelen=100&fields=values.hash,next&include=" + Uri.EscapeDataString(p.Target ?? "") + "&exclude="
+                    + J.S(b, "source.commit.hash")).Take(MaxBehind).Count();
+            }
+            catch (ApiException) { } // a fork's commit or a deleted branch: unknown
         // Conflicts matter on all the author's PRs (Ask Claude to resolve conflicts), CI only on the approved ones. The PR's conflicts
         // redirect to file-conflicts for its commits: one entry per conflicted file. (Diffstat lost its "merge conflict" status.)
         if (p.IsAuthor)
@@ -1039,14 +1093,14 @@ static class Claude
             + "request with: number, title, url, source and target branch, author (login), createdAt and updatedAt (ISO 8601), draft, reviewers "
             + "(logins of requested reviewers, assignees other than the author, and anyone who reviewed), approved (approved enough to merge), "
             + "changesRequested (a reviewer currently requests changes), myApproved and myChangesRequested (the same, by me), ci (success, "
-            + "pending, failed or none, for the latest commit), conflicts, unresolved (open review threads), threads (for each open review thread: "
+            + "pending, failed or none, for the latest commit), conflicts, behind (how many commits the target branch has that the source branch does not, -1 if you cannot tell), unresolved (open review threads), threads (for each open review thread: "
             + "who opened it, text (its first comment, at most 300 characters) and url (the link straight to that comment)), and events: every comment, approval "
             + "and change request, with who (login), kind (comment, approve or changes) and at (ISO 8601).\n"
             + (before.Count == 0 ? "" : "These were open last time: " + string.Join(", ", before.Select(p => p.Number)) + ". For each one not open "
             + "anymore, report its state: merged or declined.\n")
             + "\nAnswer with this JSON only, nothing else:\n{\"me\":\"login\",\"prs\":[{\"number\":1,\"title\":\"\",\"url\":\"\",\"source\":\"\",\"target\":\"\","
             + "\"author\":\"\",\"createdAt\":\"\",\"updatedAt\":\"\",\"draft\":false,\"reviewers\":[],\"approved\":false,\"changesRequested\":false,"
-            + "\"myApproved\":false,\"myChangesRequested\":false,\"ci\":\"none\",\"conflicts\":false,\"unresolved\":0,\"threads\":[{\"who\":\"\",\"text\":\"\",\"url\":\"\"}],\"events\":[{\"who\":\"\",\"kind\":\"comment\","
+            + "\"myApproved\":false,\"myChangesRequested\":false,\"ci\":\"none\",\"conflicts\":false,\"behind\":0,\"unresolved\":0,\"threads\":[{\"who\":\"\",\"text\":\"\",\"url\":\"\"}],\"events\":[{\"who\":\"\",\"kind\":\"comment\","
             + "\"at\":\"\"}]}],\"closed\":[{\"number\":1,\"state\":\"merged\"}]}";
         object o = Json(Ask(prompt, 15));
         string me = J.S(o, "me");
@@ -1068,6 +1122,7 @@ static class Claude
             p.MyChanges = J.B(x, "myChangesRequested");
             p.Ci = J.S(x, "ci") ?? "none";
             p.Conflicts = J.B(x, "conflicts");
+            p.Behind = J.Count(x, "behind");
             p.Unresolved = J.I(x, "unresolved");
             foreach (object t in J.L(x, "threads")) p.Threads.Add(Comment.Of(J.S(t, "who"), J.S(t, "text"), J.S(t, "url")));
             p.Mergeable = !p.Conflicts && (p.Ci == "success" || p.Ci == "none") && !p.Draft;
@@ -1253,6 +1308,63 @@ static class Merger
     }
 }
 
+class Synced
+{
+    public List<Pr> Done = new List<Pr>(), UpToDate = new List<Pr>(), Claude = new List<Pr>(); // Claude: left for it, in order
+    public List<string> Problems = new List<string>();
+}
+
+// Sync to target branch: merges a pull request's target branch into its own.
+static class Syncer
+{
+    // Which of prs to sync, in order: in a waterfall (one targets another's branch) the root first, up to the tip. Not those with
+    // conflicts, nor those up to date unless the branch they target is about to change.
+    public static List<Pr> Plan(List<Pr> prs)
+    {
+        var seen = new HashSet<Pr>(); // also ends a loop: two pull requests between the same two branches
+        var plan = new List<Pr>();
+        Action<Pr> visit = null;
+        visit = p =>
+        {
+            if (!seen.Add(p)) return;
+            List<Pr> below = prs.Where(o => Below(o, p)).ToList();
+            foreach (Pr o in below) visit(o);
+            if (!p.Conflicts && (p.Behind != 0 || below.Any(plan.Contains))) plan.Add(p);
+        };
+        foreach (Pr p in prs) visit(p);
+        return plan;
+    }
+
+    // p targets o's branch.
+    static bool Below(Pr o, Pr p) { return o != p && o.SameRepo && o.Watch == p.Watch && o.Source == p.Target; }
+
+    // Through the API where it can; the rest is left for Claude, with whatever sits on top of it.
+    public static Synced Run(Dictionary<string, HostAuth> hosts, List<Watch> watches, List<Pr> plan)
+    {
+        var result = new Synced();
+        foreach (Pr p in plan)
+        {
+            Repo r = Repo.Parse(p.Watch);
+            bool handled = false;
+            if (r.CanSync && !watches.Any(w => w.Url == p.Watch && w.Mode == "claude") && !result.Claude.Any(o => Below(o, p)))
+                foreach (var login in Auth.Logins(hosts, r))
+                {
+                    r.Api = new Api(login.Value);
+                    try { (r.Sync(p) ? result.Done : result.UpToDate).Add(p); }
+                    catch (ApiException e)
+                    {
+                        if (e.NeedsAccess) continue; // refused, nothing changed: next login, then Claude
+                        result.Problems.Add(p.Repo + " " + p.Ref() + ": " + e.Message);
+                    }
+                    handled = true;
+                    break;
+                }
+            if (!handled) result.Claude.Add(p);
+        }
+        return result;
+    }
+}
+
 // "Ask Claude to review", "to fix the comments", "to resolve conflicts", "to request changes", and the move of a merged pull request's
 // ticket: an interactive Claude Code session the user watches. In the
 // repository's clone when Claude Launcher has one as a project (opened in that project's Windows Terminal window when Claude Launcher
@@ -1262,7 +1374,7 @@ class Review
     public string Session, Where; // Session: the Claude Code session id PR Watch gave it
     public DateTime Started;
     public bool Worked; // seen busy: idle after that means its review is done
-    public string Job = "review"; // review, fix (the comments), conflicts (resolve them), changes (request them), approve,
+    public string Job = "review"; // review, fix (the comments), conflicts (resolve them), changes (request them), approve, sync,
         // or approved, requested or merged: done by PR Watch, the session only moves its ticket
     [ScriptIgnore] public int Pid, Misses;
     [ScriptIgnore] public string Status; // busy, waiting or idle, as Claude Code reports it; null when not found
@@ -1281,6 +1393,29 @@ static class Reviewer
     {
         Repo r = Repo.Parse(p.Watch);
         string project, folder = Clone(r, out project);
+        return Launch((job == "fix" ? "Fix " : job == "conflicts" ? "Conflicts " : job == "changes" ? "Changes " : job == "approve" ? "Approve " : Moves(job) ? "Ticket "
+            : "Review ") + p.Repo + " " + p.Ref(), job, effort, inLauncher, project, folder, new string[0], FirstMessage(r, p, job, notes, folder != null, board));
+    }
+
+    // One session that syncs all of prs, in their order, whatever their repositories.
+    public static Review StartSync(List<Pr> prs, string effort, bool inLauncher)
+    {
+        var clones = new Dictionary<string, string>(); // per watched URL
+        string project = null, folder = null;
+        foreach (string url in prs.Select(p => p.Watch).Distinct())
+        {
+            string name, clone = Clone(Repo.Parse(url), out name);
+            if (clone == null) continue;
+            clones[url] = clone;
+            if (folder == null) { folder = clone; project = name; }
+        }
+        return Launch("Sync " + (prs.Count == 1 ? prs[0].Repo + " " + prs[0].Ref() : prs.Count + " pull requests"), "sync", effort, inLauncher, project, folder,
+            clones.Values.Where(c => c != folder).Distinct().ToArray(), SyncPrompt(prs, clones));
+    }
+
+    // folder: where it starts, a clone (project: its Claude Launcher project), or null. others: more folders it may work in.
+    static Review Launch(string title, string job, string effort, bool inLauncher, string project, string folder, string[] others, string message)
+    {
         string id = Guid.NewGuid().ToString(), dir = Path.Combine(App.Home, "reviews");
         Directory.CreateDirectory(dir);
         foreach (string old in Directory.GetFiles(dir).Where(f => File.GetLastWriteTimeUtc(f) < DateTime.UtcNow.AddDays(-7)))
@@ -1292,10 +1427,10 @@ static class Reviewer
         // claude.exe itself: through cmd (npm's claude.cmd) the prompt could not hold line breaks.
         string exe = Cli.Find("claude") ?? Cli.Find(@"node_modules\@anthropic-ai\claude-code\bin\claude");
         if (exe == null) throw new InvalidOperationException("Claude Code is not installed: claude.exe is not on the PATH.");
-        string name = Regex.Replace((job == "fix" ? "Fix " : job == "conflicts" ? "Conflicts " : job == "changes" ? "Changes " : job == "approve" ? "Approve " : Moves(job) ? "Ticket "
-            : "Review ") + p.Repo + " " + p.Ref(), "[^\\w .#!-]", "");
-        var args = new List<string> { "--effort", Efforts.Contains(effort) ? effort : "high", "--session-id", id, "-n", name, "--settings", settings,
-            FirstMessage(r, p, job, notes, folder != null, board) };
+        string name = Regex.Replace(title, "[^\\w .#!-]", "");
+        var args = new List<string>();
+        foreach (string other in others) args.AddRange(new[] { "--add-dir", other });
+        args.AddRange(new[] { "--effort", Efforts.Contains(effort) ? effort : "high", "--session-id", id, "-n", name, "--settings", settings, message });
         var review = new Review { Session = id, Started = DateTime.UtcNow, Job = job };
         bool launcher = inLauncher && folder != null && Process.GetProcessesByName("ClaudeLauncher").Length > 0;
         if (launcher)
@@ -1368,6 +1503,30 @@ static class Reviewer
             + "Build and run the tests when the project has them.\n"
             + "Then report each conflicted file: how you resolved it and why.\n"
             + "Conclude the merge with a commit, but do not push until I ask you to.";
+    }
+
+    // The first message of the one session that syncs prs, already in order. clones: the user's clone per watched URL, when known.
+    public static string SyncPrompt(List<Pr> prs, Dictionary<string, string> clones)
+    {
+        var list = new StringBuilder();
+        foreach (var repo in prs.GroupBy(p => p.Watch)) // keeps the order inside each repository
+        {
+            Repo r = Repo.Parse(repo.Key);
+            string clone;
+            list.Append("\n" + r.Site + " " + r.Host + "/" + r.Slug + (clones.TryGetValue(repo.Key, out clone) ? ", my clone is " + clone : ", no clone that I know of") + ":\n");
+            int n = 0;
+            foreach (Pr p in repo) list.Append(++n + ". " + p.Url + " : " + p.Source + (p.SameRepo ? "" : " (in a fork)") + " into " + p.Target + "\n");
+        }
+        return "Sync my pull requests below with their target branch: merge the target branch into the pull request's branch, and push it. You have my go to "
+            + "push these branches.\n" + list
+            + "\nKeep this order in each repository. When a pull request targets another one's branch (a waterfall), that one comes first, so changes "
+            + "travel from the root up to the tip: fetch again before each pull request, to merge what you just pushed.\n\n"
+            + "Do not touch my working folders: in each clone, use a temporary git worktree with a detached HEAD, and remove it at the end. Without a "
+            + "clone, make one in a temporary folder. For each pull request, fetch both branches from the repository's remote, check out the remote commit of "
+            + "its branch, merge the remote commit of its target, and push the result to its branch. Never rebase or force push.\n"
+            + "When a merge has conflicts, abort it, push nothing for that pull request and go on with the next one. Leave one that is already up to date.\n"
+            + "Change nothing else: no comment, no approval, no other branch.\n"
+            + "At the end, report each pull request: synced, already up to date, or skipped and why. Tell me which of my local branches are now behind.";
     }
 
     // The first message of a session that requests changes on someone else's pull request, from the user's review comments.
@@ -1808,6 +1967,8 @@ static class Look
         return null;
     }
 
+    public static string Behind(Pr p) { return p.Behind + (p.Kind == "bitbucket" && p.Behind >= BitbucketRepo.MaxBehind ? "+" : ""); }
+
     public static string Age(TimeSpan t)
     {
         if (t.TotalDays >= 1) return (int)t.TotalDays + "d " + t.Hours + "h";
@@ -2150,6 +2311,23 @@ static class SelfTest
 
         check(Updater.Newer("1.2.0", "1.1.9+20261202T000000Z") && Updater.Newer("1.1.0+20261203T000000Z", "1.1.0+20261202T000000Z")
             && !Updater.Newer("1.1.0", "1.1.0+20261202T000000Z") && !Updater.Newer(null, "1.0.0"), "update order");
+
+        // A waterfall listed tip first, another repository with the same branch names, a conflict in the middle of a second waterfall.
+        Func<int, string, string, int, Pr> wf = (number, source, target, behind) => new Pr { Kind = "gitlab", Watch = "https://gitlab.com/g/p", Repo = "p", Number = number,
+            Url = "https://gitlab.com/g/p/-/merge_requests/" + number, Source = source, Target = target, Behind = behind };
+        Pr tip = wf(3, "c", "b", 0), mid = wf(2, "b", "a", 0), root = wf(1, "a", "main", 4), fresh = wf(4, "d", "main", 0), clash = wf(5, "e", "main", 2), onClash = wf(6, "f", "e", 0),
+            unknown = wf(7, "g", "main", -1), other = new Pr { Kind = "bitbucket", Watch = "https://bitbucket.org/w/q", Repo = "q", Number = 8, Url = "https://bitbucket.org/w/q/pull-requests/8", Source = "x", Target = "a", Behind = 0 };
+        clash.Conflicts = true;
+        Func<Pr[], string> planned = prs => string.Join(",", Syncer.Plan(prs.ToList()).Select(x => x.Number));
+        check(planned(new[] { tip, mid, fresh, clash, onClash, root, unknown, other }) == "1,2,3,7", "sync order, root first");
+        check(planned(new[] { tip }) == "" && planned(new[] { clash }) == "" && planned(new[] { wf(1, "a", "b", 1), wf(2, "b", "a", 1) }) == "2,1", "sync of one, of a conflict, of a loop");
+        other.Behind = 1;
+        string syncPrompt = Reviewer.SyncPrompt(Syncer.Plan(new List<Pr> { tip, other, mid, root }), new Dictionary<string, string> { { root.Watch, @"D:\p" } });
+        check(syncPrompt.Contains("GitLab gitlab.com/g/p, my clone is D:\\p:\n1. " + root.Url + " : a into main\n2. " + mid.Url + " : b into a\n3. " + tip.Url + " : c into b\n")
+            && syncPrompt.Contains("Bitbucket bitbucket.org/w/q, no clone that I know of:\n1. " + other.Url + " : x into a\n"), "sync prompt, one list for all");
+        Synced left = Syncer.Run(new Dictionary<string, HostAuth>(), new List<Watch>(), new List<Pr> { root, mid, other });
+        check(left.Claude.Count == 3 && left.Done.Count == 0 && left.Problems.Count == 0, "gitlab and bitbucket syncs go to Claude");
+        check(J.Count(J.Parse("{\"a\":0}"), "a") == 0 && J.Count(J.Parse("{}"), "a") == -1 && J.Parse<Pr>("{}").Behind == -1, "unknown is not 0 behind");
 
         var st = new State();
         st.Open.Add(n);

@@ -429,7 +429,7 @@ class MainWindow : Window
     readonly DispatcherTimer timer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
     readonly List<Watch> queued = new List<Watch>();
     readonly List<Action> queuedDone = new List<Action>();
-    bool showSettings, busy, quitting, updating, menuOpen, asking;
+    bool showSettings, busy, quitting, updating, menuOpen, asking, syncing;
     readonly HashSet<string> showHidden = new HashSet<string>(); // folded subgroups (Drafts, Hidden) that are open
     readonly DispatcherTimer reviewTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) }; // runs while Claude reviews something
     Pr balloonPr;
@@ -984,6 +984,7 @@ class MainWindow : Window
             App.SaveSettings(settings);
             Render();
         };
+        if (key == "author") SyncMenu(head, all);
         list.Children.Add(head);
         if (collapsed) return;
         if (all.Count == 0)
@@ -1018,8 +1019,22 @@ class MainWindow : Window
             if (show) showHidden.Remove(open); else showHidden.Add(open);
             Render();
         };
+        if (open == "author drafts") SyncMenu(sub, prs);
         list.Children.Add(sub);
         if (show) foreach (Pr p in prs) list.Children.Add(Row(p));
+    }
+
+    // The right-click menu of the Author group and of its drafts: syncs every pull request in it.
+    void SyncMenu(FrameworkElement head, List<Pr> prs)
+    {
+        if (prs.Count == 0) return;
+        var sync = new MenuItem { Header = "Sync to target branch" };
+        sync.Click += delegate { Sync(prs); };
+        var menu = new ContextMenu();
+        menu.Items.Add(sync);
+        menu.Opened += delegate { menuOpen = true; };
+        menu.Closed += delegate { menuOpen = false; };
+        head.ContextMenu = menu;
     }
 
     // marks: settings.Hidden or settings.Muted.
@@ -1105,6 +1120,9 @@ class MainWindow : Window
                 comments.MouseLeftButtonUp += (s, e) => { e.Handled = true; ShowThreads(p, card); }; // handled: the card would open the PR
             }
             add(comments);
+            if (p.Behind >= 0)
+                add(Meta("\uE74B", Look.Behind(p), p.Behind > 0 ? Ui.Sub : Ui.Dim, p.Behind == 0 ? "Up to date with " + p.Target
+                    : Look.Behind(p) + " commit" + (p.Behind == 1 ? "" : "s") + " behind " + p.Target + (p.IsAuthor && !p.Conflicts ? ". Right-click > Sync to target branch." : ".")));
             // The review state, whoever reviews: the dot on the left is about what you have to do.
             add(p.ChangesRequested ? Ui.Pill("Changes requested", Ui.Red, Ui.Hex("#3A1D20"))
                 : p.Approved ? Ui.Pill("Approved", Ui.Green, Ui.Hex("#17321F")) : Ui.Pill("Not reviewed", Ui.Sub, Ui.PillBack));
@@ -1160,6 +1178,7 @@ class MainWindow : Window
         if (icon == "ready" && !closed) item("Merge to target branch", () => Merge(p));
         if (!closed && p.Group() == "unassigned") item("Assign to me", () => Assign(p));
         if (!closed && p.IsAuthor && p.Draft) item("Mark ready for review", () => MarkReady(p));
+        if (!closed && p.IsAuthor && !p.Conflicts) item("Sync to target branch", () => Sync(new List<Pr> { p }));
         if (!closed && !p.IsAuthor)
         {
             if (settings.ReviewActions == "menu")
@@ -1417,6 +1436,89 @@ class MainWindow : Window
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
+    // Merges each one's target branch into it. They are read again first: counts and conflicts may be minutes old. Several are listed for
+    // the user's go. asked: as on screen.
+    void Sync(List<Pr> asked)
+    {
+        if (syncing) { footer.Text = "A sync is already running."; return; }
+        syncing = true;
+        var keys = new HashSet<string>(asked.Select(p => p.Key));
+        var watches = settings.Watches.Where(w => asked.Any(p => p.Watch == w.Url)).ToList();
+        Poll(watches.Where(w => w.Mode != "claude").ToList(), () => // Claude's reads cost, and take minutes
+        {
+            List<Pr> prs = state.Open.Where(p => keys.Contains(p.Key) && p.IsAuthor).ToList(), plan = Syncer.Plan(prs), clash = prs.Where(p => p.Conflicts).ToList();
+            string skipped = clash.Count == 0 ? "" : "Skipped, conflicts to resolve first: " + string.Join(", ", clash.Select(p => p.Repo + " " + p.Ref())) + ".";
+            if (plan.Count == 0)
+            {
+                syncing = false;
+                footer.Text = skipped.Length > 0 ? skipped : "Nothing to sync: up to date with the target branch.";
+                return;
+            }
+            if (asked.Count > 1 && !ConfirmSync(plan, skipped)) { syncing = false; return; }
+            footer.Text = "Syncing " + Names(plan) + "…";
+            var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
+            Task.Run(() => Syncer.Run(hosts, watches, plan)).ContinueWith(t =>
+            {
+                syncing = false;
+                if (t.IsFaulted)
+                {
+                    Dialog.Ask(this, "Sync to target branch", "The sync stopped: " + t.Exception.InnerException.Message, "OK");
+                    UpdateFooter();
+                    return;
+                }
+                Synced s = t.Result;
+                footer.Text = s.Done.Count > 0 ? "Synced " + Names(s.Done) + "." : "Already up to date.";
+                if (s.Claude.Count > 0) AskSync(s.Claude);
+                if (s.Done.Count > 0) Poll(watches.Where(w => s.Done.Any(p => p.Watch == w.Url)).ToList(), null);
+                if (s.Problems.Count > 0) Dialog.Ask(this, "Sync to target branch", "Not synced:\n" + string.Join("\n", s.Problems), "OK");
+            }, TaskScheduler.FromCurrentSynchronizationContext());
+        });
+    }
+
+    static string Names(List<Pr> prs) { return prs.Count == 1 ? prs[0].Repo + " " + prs[0].Ref() : prs.Count + " pull requests"; }
+
+    bool ConfirmSync(List<Pr> plan, string skipped)
+    {
+        var rows = new StackPanel();
+        foreach (Pr p in plan)
+        {
+            var row = Ui.Para(p.Repo + " " + p.Ref() + "  " + p.Title, null, 12.5);
+            row.Inlines.Add(new LineBreak());
+            row.Inlines.Add(new Run(p.Target + " → " + p.Source + (p.Behind > 0 ? ", " + Look.Behind(p) + " behind" : "")) { Foreground = Ui.Sub });
+            rows.Children.Add(row);
+        }
+        var content = new StackPanel();
+        content.Children.Add(Ui.Para("Merges the target branch into each of these branches and pushes them, in this order. Through the API where the site has a "
+            + "call for it (GitHub); one Claude session does all the others."));
+        content.Children.Add(new ScrollViewer { Content = rows, MaxHeight = 340, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 6, 0, 0) });
+        if (skipped.Length > 0) content.Children.Add(Ui.Para(skipped, Ui.Yellow));
+        var d = new Dialog(this, "Sync " + Names(plan) + "?", content, "Sync", "Cancel");
+        d.ShowDialog();
+        return d.Choice == 0;
+    }
+
+    // One Claude session for all of them, followed from each row. A row whose own session is still open keeps it, unless it is the only one.
+    void AskSync(List<Pr> prs)
+    {
+        footer.Text = "Starting Claude to sync " + Names(prs) + "…";
+        string effort = settings.ReviewEffort;
+        bool inLauncher = settings.ReviewInLauncher;
+        Task.Run(() => Reviewer.StartSync(prs, effort, inLauncher)).ContinueWith(t =>
+        {
+            if (t.IsFaulted)
+            {
+                Dialog.Ask(this, "Sync to target branch", "Claude could not be started: " + t.Exception.InnerException.Message, "OK");
+                UpdateFooter();
+                return;
+            }
+            foreach (Pr p in prs) if (prs.Count == 1 || !state.Reviews.ContainsKey(p.Key)) state.Reviews[p.Key] = t.Result;
+            App.SaveState(state);
+            reviewTimer.Start();
+            Render();
+            footer.Text = "Claude is syncing " + Names(prs) + " " + t.Result.Where + ", with " + effort + " effort.";
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
     // Approve or request changes, in a dialog that names the pull request: no single misclick in the menu does either.
     void VerdictDialog(Pr p)
     {
@@ -1492,7 +1594,7 @@ class MainWindow : Window
     static string Doing(string job)
     {
         return job == "fix" ? "working on the comments of" : job == "conflicts" ? "resolving the conflicts of" : job == "changes" ? "requesting changes on"
-            : job == "approve" ? "approving" : Reviewer.Moves(job) ? "moving the ticket of" : "reviewing";
+            : job == "approve" ? "approving" : job == "sync" ? "syncing" : Reviewer.Moves(job) ? "moving the ticket of" : "reviewing";
     }
 
     void ShowReview(Pr p, Review v)
@@ -1511,7 +1613,7 @@ class MainWindow : Window
             footer.Text = "Could not close Claude's report on " + p.Repo + " " + p.Ref() + (v.Status == "busy" || v.Status == "waiting" ? ": it is working again." : ".");
             return;
         }
-        state.Reviews.Remove(p.Key);
+        foreach (string key in state.Reviews.Where(e => e.Value.Session == v.Session).Select(e => e.Key).ToList()) state.Reviews.Remove(key); // a sync has several
         App.SaveState(state);
         if (state.Reviews.Count == 0) reviewTimer.Stop();
         Render();
@@ -1521,13 +1623,17 @@ class MainWindow : Window
     void CheckReviews()
     {
         bool changed = false;
-        foreach (var e in state.Reviews.ToList())
+        foreach (Review v in state.Reviews.Values.Distinct().ToList()) // once each: a sync's is shared by its pull requests
         {
-            string before = e.Value.Status;
-            bool worked = e.Value.Worked;
-            Reviewer.Update(e.Value);
-            if (Reviewer.Over(e.Value)) { state.Reviews.Remove(e.Key); changed = true; }
-            else if ((e.Value.Status ?? before) != before || e.Value.Worked != worked) changed = true;
+            string before = v.Status;
+            bool worked = v.Worked;
+            Reviewer.Update(v);
+            if (Reviewer.Over(v))
+            {
+                foreach (string key in state.Reviews.Where(e => e.Value == v).Select(e => e.Key).ToList()) state.Reviews.Remove(key);
+                changed = true;
+            }
+            else if ((v.Status ?? before) != before || v.Worked != worked) changed = true;
         }
         if (!changed) return;
         App.SaveState(state);
