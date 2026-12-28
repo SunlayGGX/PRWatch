@@ -78,7 +78,8 @@ $app = Join-Path $build 'PRWatch.exe'
 & $csc /nologo /target:winexe /optimize+ "/lib:$wpf" /r:PresentationFramework.dll /r:PresentationCore.dll /r:WindowsBase.dll /r:System.Xaml.dll `
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Security.dll /r:UIAutomationClient.dll /r:UIAutomationTypes.dll `
     "/win32icon:$ico" "/resource:$(Join-Path $build 'icon32.png'),icon32.png" "/resource:$(Join-Path $build 'icon256.png'),icon256.png" `
-    "/out:$app" (Join-Path $PSScriptRoot 'PRWatch.cs') (Join-Path $PSScriptRoot 'Ui.cs') $info
+    "/out:$app" (Join-Path $PSScriptRoot 'PRWatch.cs') (Join-Path $PSScriptRoot 'Ui.cs') (Join-Path $PSScriptRoot 'Diff.cs') (Join-Path $PSScriptRoot 'Viewer.cs') `
+    (Join-Path $PSScriptRoot 'Chat.cs') (Join-Path $PSScriptRoot 'Checks.cs') (Join-Path $PSScriptRoot 'Demo.cs') $info
 if ($LASTEXITCODE) { throw 'App build failed.' }
 $log = Join-Path $build 'selftest.txt'
 $test = Start-Process $app '/selftest' -Wait -PassThru -RedirectStandardOutput $log

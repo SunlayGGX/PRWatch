@@ -33,6 +33,7 @@ static class Program
         if (args.Contains("/selftest")) return SelfTest.Run();
         if (args.Length == 2 && args[0] == "/poll") return PollCommand(args[1]);
         if (args.Length == 2 && args[0] == "/demo") return Demo.Render(args[1]);
+        if (args.Length == 1 && args[0] == "/demo") return Demo.Run();
         var show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\PRWatch.Show");
         if (!App.TakeSingle(args.Contains("/restart")))
         {
@@ -43,17 +44,19 @@ static class Program
         try { File.Delete(App.Exe + ".old"); } // left by an update; locked while the old copy was closing
         catch (Exception) { }
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown, Resources = Ui.Resources() };
-        app.DispatcherUnhandledException += (s, e) =>
-        {
-            try { File.AppendAllText(Path.Combine(App.Home, "errors.log"), DateTime.Now.ToString("s") + " " + e.Exception + "\r\n\r\n"); }
-            catch (Exception) { }
-            e.Handled = true; // logged; PR Watch keeps watching
-        };
+        app.DispatcherUnhandledException += Failed;
         var main = new MainWindow(args.Contains("/tray"));
         app.SessionEnding += delegate { main.Quit(); };
         new Thread(() => { while (show.WaitOne()) main.Dispatcher.BeginInvoke(new Action(main.ShowPanel)); }) { IsBackground = true }.Start();
         app.Run();
         return 0;
+    }
+
+    public static void Failed(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        try { File.AppendAllText(Path.Combine(App.Home, "errors.log"), DateTime.Now.ToString("s") + " " + e.Exception + "\r\n\r\n"); }
+        catch (Exception) { }
+        e.Handled = true; // logged; PR Watch keeps watching
     }
 
     [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int processId);
@@ -182,6 +185,17 @@ static class Ui
         return new Border { Background = back, CornerRadius = new CornerRadius(4), Padding = new Thickness(6, 1, 6, 2), Child = t, VerticalAlignment = VerticalAlignment.Center };
     }
 
+    // Takes an element off where it is, to show it elsewhere.
+    public static void Detach(FrameworkElement e)
+    {
+        var panel = e.Parent as Panel;
+        var one = e.Parent as Decorator;
+        var content = e.Parent as ContentControl;
+        if (panel != null) panel.Children.Remove(e);
+        else if (one != null) one.Child = null;
+        else if (content != null) content.Content = null;
+    }
+
     // Rounded dark panel with a soft shadow; the shadow is a sibling, so the text stays crisp.
     public static Grid Frame(UIElement content)
     {
@@ -281,6 +295,35 @@ static class Ui
       </ControlTemplate>
     </Setter.Value></Setter>
   </Style>
+  <Style x:Key='Check' TargetType='CheckBox'>
+    <Setter Property='Cursor' Value='Hand'/>
+    <Setter Property='Foreground' Value='#8B949E'/>
+    <Setter Property='FontSize' Value='12'/>
+    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
+    <Setter Property='Template'><Setter.Value>
+      <ControlTemplate TargetType='CheckBox'>
+        <StackPanel Orientation='Horizontal' Background='Transparent'>
+          <Border x:Name='Box' Width='15' Height='15' CornerRadius='4' BorderThickness='1' BorderBrush='#6E7681' Background='Transparent' VerticalAlignment='Center'>
+            <TextBlock x:Name='Mark' Text='&#xE73E;' FontFamily='Segoe Fluent Icons, Segoe MDL2 Assets' FontSize='10' Foreground='#FFFFFF' HorizontalAlignment='Center' VerticalAlignment='Center' Visibility='Collapsed'/>
+          </Border>
+          <ContentPresenter x:Name='Words' Margin='7,0,0,0' VerticalAlignment='Center'/>
+        </StackPanel>
+        <ControlTemplate.Triggers>
+          <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Box' Property='BorderBrush' Value='#E6EDF3'/></Trigger>
+          <Trigger Property='IsChecked' Value='True'>
+            <Setter TargetName='Box' Property='Background' Value='#238636'/>
+            <Setter TargetName='Box' Property='BorderBrush' Value='#238636'/>
+            <Setter TargetName='Mark' Property='Visibility' Value='Visible'/>
+          </Trigger>
+          <Trigger Property='HasContent' Value='False'><Setter TargetName='Words' Property='Margin' Value='0'/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate>
+    </Setter.Value></Setter>
+  </Style>
+  <Style x:Key='Bare' TargetType='ListBoxItem'>
+    <Setter Property='Focusable' Value='False'/>
+    <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='ListBoxItem'><ContentPresenter/></ControlTemplate></Setter.Value></Setter>
+  </Style>
   <Style TargetType='TextBox'>
     <Setter Property='Background' Value='#0D1117'/>
     <Setter Property='Foreground' Value='#E6EDF3'/>
@@ -290,10 +333,11 @@ static class Ui
     <Setter Property='BorderThickness' Value='1'/>
     <Setter Property='Padding' Value='8,6'/>
     <Setter Property='FontSize' Value='13'/>
+    <Setter Property='VerticalContentAlignment' Value='Center'/>
     <Setter Property='Template'><Setter.Value>
       <ControlTemplate TargetType='TextBox'>
         <Border x:Name='B' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}' CornerRadius='6'>
-          <ScrollViewer x:Name='PART_ContentHost' Margin='{TemplateBinding Padding}' VerticalAlignment='Center'/>
+          <ScrollViewer x:Name='PART_ContentHost' Margin='{TemplateBinding Padding}' VerticalAlignment='{TemplateBinding VerticalContentAlignment}'/>
         </Border>
         <ControlTemplate.Triggers><Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='B' Property='BorderBrush' Value='#D97757'/></Trigger></ControlTemplate.Triggers>
       </ControlTemplate>
@@ -331,8 +375,21 @@ static class Ui
     <Setter Property='Cursor' Value='Hand'/>
     <Setter Property='Template'><Setter.Value>
       <ControlTemplate TargetType='MenuItem'>
-        <Border x:Name='B' Background='Transparent' CornerRadius='5' Padding='12,7'><ContentPresenter ContentSource='Header'/></Border>
-        <ControlTemplate.Triggers><Trigger Property='IsHighlighted' Value='True'><Setter TargetName='B' Property='Background' Value='#2D333B'/></Trigger></ControlTemplate.Triggers>
+        <Grid>
+          <Border x:Name='B' Background='Transparent' CornerRadius='5' Padding='12,7'>
+            <DockPanel>
+              <TextBlock x:Name='More' DockPanel.Dock='Right' Text='&#xE76C;' FontFamily='Segoe Fluent Icons, Segoe MDL2 Assets' FontSize='9' Foreground='#8B949E' Margin='14,0,0,0' VerticalAlignment='Center' Visibility='Collapsed'/>
+              <ContentPresenter ContentSource='Header'/>
+            </DockPanel>
+          </Border>
+          <Popup x:Name='PART_Popup' Placement='Right' AllowsTransparency='True' Focusable='False' IsOpen='{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}'>
+            <Border Background='#1C2128' BorderBrush='#30363D' BorderThickness='1' CornerRadius='8' Padding='4'><ItemsPresenter/></Border>
+          </Popup>
+        </Grid>
+        <ControlTemplate.Triggers>
+          <Trigger Property='IsHighlighted' Value='True'><Setter TargetName='B' Property='Background' Value='#2D333B'/></Trigger>
+          <Trigger Property='HasItems' Value='True'><Setter TargetName='More' Property='Visibility' Value='Visible'/></Trigger>
+        </ControlTemplate.Triggers>
       </ControlTemplate>
     </Setter.Value></Setter>
   </Style>
@@ -422,6 +479,10 @@ class MainWindow : Window
 {
     readonly Settings settings;
     readonly State state;
+    readonly ViewerState viewed; // what the PR viewer remembers
+    readonly Dictionary<string, Viewer> viewers = new Dictionary<string, Viewer>(); // the open ones, per Pr.Key
+    readonly HashSet<string> pushing = new HashSet<string>(); // Pr.Key of those whose comments are being sent
+    int unsent; // comments not pushed, as the rows last told
     readonly Forms.NotifyIcon tray; // null in a demo
     readonly StackPanel list = new StackPanel();
     readonly TextBlock footer, heading, spinner;
@@ -447,6 +508,7 @@ class MainWindow : Window
     {
         settings = demoSettings ?? App.LoadSettings();
         state = demoState ?? App.LoadState();
+        viewed = demoState != null ? new ViewerState() : App.LoadViewer();
         Title = "PR Watch";
         Topmost = settings.Topmost;
         WindowStyle = WindowStyle.None;
@@ -580,7 +642,7 @@ class MainWindow : Window
         tray.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) { if (IsVisible && IsActive) HidePanel(); else ShowPanel(); } };
         tray.BalloonTipClicked += delegate
         {
-            if (balloonPr != null) { OpenPr(balloonPr); return; }
+            if (balloonPr != null) { Open(balloonPr); return; }
             if (balloonOrgs != null && focus != null && balloonOrgs.Any(o => !Same(o, focus))) ShowOrg(balloonOrgs.Count == 1 ? balloonOrgs[0] : null); // what it told is on screen
             ShowPanel();
         };
@@ -608,7 +670,7 @@ class MainWindow : Window
         Render();
     }
 
-    Button IconButton(string glyph, string tip, Action click)
+    public Button IconButton(string glyph, string tip, Action click)
     {
         var b = new Button { Style = (Style)FindResource("IconButton"), Content = glyph, ToolTip = tip };
         b.Click += delegate { click(); };
@@ -644,6 +706,7 @@ class MainWindow : Window
     void AskClose()
     {
         if (!IsVisible || asking) return;
+        if (App.Demo) { Quit(); return; }
         asking = true;
         int choice = Dialog.Ask(this, "Close PR Watch?", "PR Watch can keep running in the background: its icon stays in the tray (the ^ next "
             + "to the clock), it keeps checking your pull requests and pops up when one needs you. Starting PR Watch again brings this window back.",
@@ -668,10 +731,14 @@ class MainWindow : Window
     {
         if (quitting) return;
         SavePlacement();
-        App.SaveState(state);
         quitting = true;
-        tray.Visible = false;
-        tray.Dispose();
+        foreach (Viewer v in viewers.Values.ToList()) v.Close(); // keeps what is being written there, ends its chats with Claude
+        App.SaveState(state);
+        if (tray != null)
+        {
+            tray.Visible = false;
+            tray.Dispose();
+        }
         Application.Current.Shutdown();
     }
 
@@ -688,7 +755,7 @@ class MainWindow : Window
     {
         Evaluate();
         if (settings.Polling) PollDue(false);
-        if (DateTime.UtcNow - state.LastUpdateCheck > TimeSpan.FromHours(6)) CheckForUpdate(false);
+        if (viewers.Count == 0 && DateTime.UtcNow - state.LastUpdateCheck > TimeSpan.FromHours(6)) CheckForUpdate(false); // an update restarts it: not in the middle of a review
         if (!showSettings && !busy && !menuOpen) Render();
         else UpdateFooter();
     }
@@ -716,7 +783,7 @@ class MainWindow : Window
     // Reads the repositories in the background, then shows and tells what changed. done runs after, on this thread.
     void Poll(List<Watch> watches, Action done)
     {
-        if (watches.Count == 0) { if (done != null) done(); return; }
+        if (watches.Count == 0 || App.Demo) { if (done != null) done(); return; }
         if (busy)
         {
             queued.AddRange(watches.Where(w => !queued.Contains(w)));
@@ -858,6 +925,7 @@ class MainWindow : Window
 
     void Render()
     {
+        foreach (string key in viewers.Keys.ToList()) viewers[key].PrChanged(state.Open.Concat(state.Closed).FirstOrDefault(p => p.Key == key));
         heading.Text = Ui.Spaced(showSettings ? "SETTINGS" : "PR WATCH");
         gear.Content = showSettings ? "" : "";
         gear.ToolTip = showSettings ? "Back to the pull requests" : "Settings";
@@ -1134,7 +1202,7 @@ class MainWindow : Window
         {
             add(Meta("", Look.Age(now - p.Created), Ui.Sub, "Open for " + Look.Age(now - p.Created)));
             comments = Meta("", p.Unresolved.ToString(), p.Unresolved > 0 ? Ui.Yellow : Ui.Dim,
-                p.Unresolved + " unresolved comment" + (p.Unresolved == 1 ? "" : "s") + (p.Threads.Count > 0 ? ": click to read them" : ""));
+                p.Unresolved + " open comment" + (p.Unresolved == 1 ? "" : "s") + (p.Threads.Count > 0 ? ": click to read them" : ""));
             if (p.Threads.Count > 0)
             {
                 comments.Cursor = Cursors.Hand;
@@ -1144,33 +1212,22 @@ class MainWindow : Window
             if (p.Behind >= 0)
                 add(Meta("\uE74B", Look.Behind(p), p.Behind > 0 ? Ui.Sub : Ui.Dim, p.Behind == 0 ? "Up to date with " + p.Target
                     : Look.Behind(p) + " commit" + (p.Behind == 1 ? "" : "s") + " behind " + p.Target + (p.IsAuthor && !p.Conflicts ? ". Right-click > Sync to target branch." : ".")));
-            // The review state, whoever reviews: the dot on the left is about what you have to do.
-            add(p.ChangesRequested ? Ui.Pill("Changes requested", Ui.Red, Ui.Hex("#3A1D20"))
-                : p.Approved ? Ui.Pill("Approved", Ui.Green, Ui.Hex("#17321F")) : Ui.Pill("Not reviewed", Ui.Sub, Ui.PillBack));
+            add(ReviewPill(p));
             if (p.Draft) add(Ui.Pill("Draft", Ui.White, Ui.Hex("#6E7681"))); // solid, as GitHub's: a draft must stand out
             if (p.Group() == "unassigned" && !p.Draft && !hidden && settings.Muted.Contains(p.Key))
                 add(Meta("\uE74F", "Muted", Ui.Dim, "No popup about it having no reviewer. Right-click > Unmute notifications."));
         }
+        if (ToPush(p) > 0) add(Meta("\uE898", ToPush(p) + " not pushed", Ui.Yellow, "Written in the PR viewer, not on the site yet. Right-click > Open in PR viewer."));
         text.Children.Add(meta);
         grid.Children.Add(text);
         var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top };
         Grid.SetColumn(right, 2);
         grid.Children.Add(right);
-        // A chain on hover, as in Jira: copies the link, a check mark says so. Hidden, not collapsed: the title keeps its width.
-        Button link = null;
-        link = IconButton("", "Copy link", delegate
-        {
-            Touch(p, "link");
-            if (!CopyLink(p)) return;
-            link.Content = "";
-            var back = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
-            back.Tick += delegate { back.Stop(); link.Content = ""; };
-            back.Start();
-        });
+        // On hover, as in Jira. Hidden, not collapsed: the title keeps its width.
+        Button link = LinkIcon(p, () => Touch(p, "link"));
         link.Visibility = Visibility.Hidden;
         right.Children.Add(link);
-        Review review;
-        if (!state.Reviews.TryGetValue(p.Key, out review)) review = null;
+        Review review = ReviewOf(p.Key);
         Button agent = review == null ? null : AgentIcon(p, review);
         if (agent != null) right.Children.Add(agent);
         if (closed) right.Children.Add(IconButton("", "Remove", delegate { state.Closed.Remove(p); App.SaveState(state); Render(); }));
@@ -1188,7 +1245,24 @@ class MainWindow : Window
         mark();
         card.MouseEnter += delegate { card.Background = Ui.CardHover; mark(); };
         card.MouseLeave += delegate { card.Background = Ui.Card; mark(); };
-        card.MouseLeftButtonUp += delegate { OpenPr(p); };
+        card.MouseLeftButtonUp += delegate { Open(p, Keyboard.Modifiers == ModifierKeys.Control); };
+        card.ContextMenu = Menu(p, false);
+        return card;
+    }
+
+    // The review state, whoever reviews: the dot on the left of a row is about what you have to do.
+    public static Border ReviewPill(Pr p)
+    {
+        return p.ChangesRequested ? Ui.Pill("Changes requested", Ui.Red, Ui.Hex("#3A1D20"))
+            : p.Approved ? Ui.Pill("Approved", Ui.Green, Ui.Hex("#17321F"))
+            : p.Commented() ? Ui.Pill("Commented", Ui.Yellow, Ui.Hex("#3A2D12")) : Ui.Pill("Not reviewed", Ui.Sub, Ui.PillBack);
+    }
+
+    // What can be done with p: a row's right-click menu, and the viewer's Actions.
+    public ContextMenu Menu(Pr p, bool inViewer)
+    {
+        bool closed = p.State != "open", hidden = settings.Hidden.Contains(p.Key);
+        Review review = ReviewOf(p.Key);
         var menu = new ContextMenu();
         Action<string, Action> item = (header, act) =>
         {
@@ -1196,9 +1270,12 @@ class MainWindow : Window
             m.Click += delegate { act(); };
             menu.Items.Add(m);
         };
-        if (icon == "ready" && !closed) item("Merge to target branch", () => Merge(p));
+        if (!inViewer) item(OpensViewer(p) ? "Open on " + Repo.Parse(p.Watch).Site : "Open in PR viewer", () => Open(p, true));
+        if (Look.Icon(p) == "ready" && !closed) item("Merge to target branch", () => Merge(p));
         if (!closed && p.Group() == "unassigned") item("Assign to me", () => Assign(p));
-        if (!closed && p.IsAuthor && p.Draft) item("Mark ready for review", () => MarkReady(p));
+        Viewer viewer = inViewer ? viewers[p.Key] : null; // there it waits for Push, as the rest
+        bool draft = viewer == null ? p.Draft : viewer.IsDraft;
+        if (!closed && p.IsAuthor) item(draft ? "Mark ready for review" : "Mark as draft", () => { if (viewer == null) MarkDraft(p, !draft); else viewer.SetDraft(!draft); });
         if (!closed && p.IsAuthor && !p.Conflicts) item("Sync to target branch", () => Sync(new List<Pr> { p }));
         if (!closed && !p.IsAuthor)
         {
@@ -1221,23 +1298,158 @@ class MainWindow : Window
             }
             else item("Approve or request changes…", () => VerdictDialog(p));
         }
-        if (review != null) item("See agent report", () => ShowReview(p, review));
-        else if (!closed)
-        {
-            item("Ask Claude to review", () => AskReview(p, "review", "Ask Claude to review"));
-            if (p.IsAuthor) item("Ask Claude to fix the comments", () => AskReview(p, "fix", "Ask Claude to fix the comments"));
-        }
+        bool report = review != null && IsReport(p, review);
+        if (review != null) item(report ? "See agent report" : "See Claude on the pipeline", () => ShowReview(p, review));
+        if (!closed && !report) item("Ask Claude to review", () => AskReview(p, "review", "Ask Claude to review"));
+        if (!closed && p.IsAuthor) item(FixName(p), () => FixComments(p));
         // Whenever it has conflicts, even with another Claude session on it: the new one is followed instead.
         if (!closed && p.IsAuthor && p.Conflicts) item("Ask Claude to resolve conflicts", () => AskReview(p, "conflicts", "Ask Claude to resolve conflicts"));
-        item("Copy link", () => CopyLink(p));
-        item(hidden ? "Unhide" : "Hide PR", () => Mark(settings.Hidden, p, !hidden));
+        if (!inViewer) item("Copy link", () => CopyLink(p)); // a button there
+        if (!inViewer) item(hidden ? "Unhide" : "Hide PR", () => Mark(settings.Hidden, p, !hidden));
         bool muted = settings.Muted.Contains(p.Key);
         // Drafts and hidden ones are muted by design.
         if (!closed && p.Group() == "unassigned" && !p.Draft && !hidden) item(muted ? "Unmute notifications" : "Mute notifications", () => Mark(settings.Muted, p, !muted));
         menu.Opened += delegate { menuOpen = true; Touch(p); };
         menu.Closed += delegate { menuOpen = false; };
-        card.ContextMenu = menu;
-        return card;
+        return menu;
+    }
+
+    // ---- PR viewer ----
+
+    public Settings Settings { get { return settings; } }
+    public Review ReviewOf(string key) { Review r; return state.Reviews.TryGetValue(key, out r) ? r : null; }
+    public bool Quitting { get { return quitting; } }
+    public List<Pr> Others(Pr p) { return state.Open.Where(o => o.Watch == p.Watch && o.Key != p.Key).ToList(); } // open too, in the same repository
+    public bool Pushing(Pr p) { return pushing.Contains(p.Key); }
+    int ToPush(Pr p) { Kept k; return viewed.Prs.TryGetValue(p.Key, out k) ? k.ToPush : 0; }
+    public Link LinkOf(Pr p) { return new Link(p.Watch, settings.Hosts, App.Demo ? Demo.SiteOf(p) : null); }
+    Window Front { get { return viewers.Values.FirstOrDefault(v => v.IsActive) ?? (Window)this; } } // where the user is: owns the dialogs
+
+    // What just happened, at the bottom of the panel and of the viewers.
+    void Say(string text)
+    {
+        footer.Text = text;
+        foreach (Viewer v in viewers.Values) v.Say(text);
+    }
+
+    // In the demo, says so instead of doing it.
+    bool OnlyDemo()
+    {
+        if (App.Demo) Say("This is sample data: nothing is sent.");
+        return App.Demo;
+    }
+
+    public Kept KeptOf(Pr p)
+    {
+        Kept k;
+        if (!viewed.Prs.TryGetValue(p.Key, out k)) viewed.Prs[p.Key] = k = new Kept { Opened = DateTime.UtcNow };
+        return k;
+    }
+
+    public void SaveKept()
+    {
+        App.SaveViewer(viewed);
+        int now = viewed.Prs.Values.Sum(k => k.ToPush);
+        if (now == unsent) return;
+        unsent = now;
+        if (!showSettings && !menuOpen) Render(); // the rows tell what is not pushed
+    }
+
+    public void OpenViewer(Pr p)
+    {
+        Touch(p);
+        Viewer v;
+        if (viewers.TryGetValue(p.Key, out v))
+        {
+            if (v.WindowState == WindowState.Minimized) v.WindowState = WindowState.Normal;
+            v.Activate();
+            return;
+        }
+        viewers[p.Key] = v = new Viewer(this, p);
+        v.Closed += delegate { viewers.Remove(p.Key); };
+        if (App.Demo && ReviewOf(p.Key) != null) Demo.Fill(v, ReviewOf(p.Key).Status == "busy");
+        v.Show();
+        v.Start();
+    }
+
+    public void SetAutoPush(bool on)
+    {
+        settings.AutoPush = on;
+        App.SaveSettings(settings);
+        Render();
+    }
+
+    // Reads p's repository again now. Not through Claude: that costs, and takes minutes.
+    public void PollFor(Pr p) { Poll(settings.Watches.Where(w => w.Url == p.Watch && w.Mode != "claude").ToList(), null); }
+
+    // Sends what was written in the viewer, in order. What the site took is forgotten here at once; what it refused stays, with why.
+    // auto: what failed before waits for the button. What the site may have already waits for the user to look. only: nothing but that one.
+    // False: something was not sent.
+    public async Task<bool> Push(Pr p, bool auto = false, Draft only = null)
+    {
+        if (!pushing.Add(p.Key)) return false;
+        Kept k = KeptOf(p);
+        Link link = LinkOf(p);
+        var failed = new HashSet<Draft>();
+        int sent = 0;
+        bool together = true;
+        try
+        {
+            Render();
+            for (; ; ) // more may be written meanwhile
+            {
+                List<Draft> next = k.Drafts.Where(d => (only == null || d == only) && !d.Unfinished && !d.Unsure && !failed.Contains(d) && !(auto && d.Error != null)).ToList();
+                if (next.Count == 0) break;
+                List<Draft> now = !together || next[0].To == null ? new List<Draft>() : next.Where(d => d.Kind == "comment" && d.To != null && d.Sha == next[0].Sha).ToList();
+                if (now.Count < 2) now = new List<Draft> { next[0] };
+                var going = J.Parse<List<Draft>>(J.Write(now)); // new commits may move the lines of the others meanwhile
+                foreach (Draft d in now) d.Sending = true;
+                App.SaveViewer(viewed);
+                try
+                {
+                    if (now.Count == 1) await Task.Run(() => link.Do(r => { r.Send(p, going[0]); return true; }));
+                    else together = await Task.Run(() => link.Do(r => r.PostTogether(p, going)));
+                    if (now.Count == 1 || together)
+                    {
+                        k.Drafts.RemoveAll(now.Contains);
+                        sent += now.Count;
+                    }
+                    foreach (Draft d in now) d.Sending = false;
+                }
+                catch (Exception e)
+                {
+                    foreach (Draft d in now) d.Failed(e.Message, ApiException.MaybeDone(e));
+                    failed.UnionWith(now);
+                }
+                App.SaveViewer(viewed);
+            }
+        }
+        finally { pushing.Remove(p.Key); }
+        unsent = viewed.Prs.Values.Sum(x => x.ToPush);
+        Render();
+        int unsure = k.Drafts.Count(d => d.Unsure && !failed.Contains(d));
+        string news = (sent > 0 ? "Pushed " + sent + (sent == 1 ? " change" : " changes") + " to " + p.Repo + " " + p.Ref() + ". " : "") + (failed.Count > 0 ? failed.Count + " could not be pushed: " + failed.First().Error : unsure > 0 ? unsure + " may be on the site already: look there, then say so in the PR viewer." : "");
+        if (news != "") Say(news);
+        Viewer v;
+        if (sent > 0 && viewers.TryGetValue(p.Key, out v)) v.Refresh();
+        if (sent > 0) PollFor(p);
+        return failed.Count + unsure == 0;
+    }
+
+    // A chain that copies the link; a check mark says it did.
+    public Button LinkIcon(Pr p, Action used = null)
+    {
+        Button link = null;
+        link = IconButton("", "Copy link", delegate
+        {
+            if (used != null) used();
+            if (!CopyLink(p)) return;
+            link.Content = "";
+            var back = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
+            back.Tick += delegate { back.Stop(); link.Content = ""; };
+            back.Start();
+        });
+        return link;
     }
 
     static bool CopyLink(Pr p)
@@ -1257,13 +1469,21 @@ class MainWindow : Window
             string name = p.AuthorName ?? p.Author ?? "?";
             return Face(name, p.Avatar, "By " + name, null);
         }
-        if (p.Reviewers.Count == 0) return Ui.T("No reviewer yet", 11.5, Ui.Dim);
+        return p.Reviewers.Count == 0 ? Ui.T("No reviewer yet", 11.5, Ui.Dim) : (UIElement)Faces(p);
+    }
+
+    // What a reviewer did (Pr.Did), in words, and its color.
+    public static string Did(string what) { return what == "approve" ? "Approved" : what == "changes" ? "Changes requested" : what == "comment" ? "Commented" : "Not reviewed"; }
+    public static Brush DidColor(string what) { return what == "approve" ? Ui.Green : what == "changes" ? Ui.Red : what == "comment" ? Ui.Yellow : null; }
+
+    // Its reviewers, each ringed in the color of what they did.
+    public Panel Faces(Pr p)
+    {
         var faces = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         foreach (Person r in p.Reviewers)
         {
             string name = r.Name ?? r.Who;
-            var face = Face(name, r.Avatar, name + (r.Verdict == "approve" ? " approved" : r.Verdict == "changes" ? " requested changes" : " reviews"),
-                r.Verdict == "approve" ? Ui.Green : r.Verdict == "changes" ? Ui.Red : null);
+            var face = Face(name, r.Avatar, name + ": " + Did(p.Did(r)).ToLowerInvariant(), DidColor(p.Did(r)));
             ((FrameworkElement)face).Margin = new Thickness(0, 0, 4, 0);
             faces.Children.Add(face);
         }
@@ -1271,7 +1491,7 @@ class MainWindow : Window
     }
 
     // A person's picture, or their name when they have none or it does not load. verdict: the ring's (and name's) color, or null.
-    UIElement Face(string name, string avatar, string tip, Brush verdict)
+    public UIElement Face(string name, string avatar, string tip, Brush verdict)
     {
         var box = new Border { ToolTip = tip, Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Center };
         BitmapImage image = null;
@@ -1304,7 +1524,7 @@ class MainWindow : Window
         return box;
     }
 
-    static Border Branch(string name)
+    public static Border Branch(string name)
     {
         var pill = Ui.Pill(name ?? "?", Ui.Hex("#9DA7B3"), Ui.Hex("#1F2630"), Ui.Mono);
         var text = (TextBlock)pill.Child;
@@ -1314,7 +1534,7 @@ class MainWindow : Window
         return pill;
     }
 
-    static Panel Meta(string glyph, string text, Brush color, string tip)
+    public static Panel Meta(string glyph, string text, Brush color, string tip)
     {
         var s = new StackPanel { Orientation = Orientation.Horizontal, ToolTip = tip, Background = Brushes.Transparent };
         var g = Ui.Glyph(glyph, 10.5, color);
@@ -1361,7 +1581,7 @@ class MainWindow : Window
             row.MouseEnter += delegate { row.Background = Ui.CardHover; };
             row.MouseLeave += delegate { row.Background = Brushes.Transparent; };
             Comment at = c;
-            row.MouseLeftButtonUp += delegate { popup.IsOpen = false; OpenLink(at.Url, p); };
+            row.MouseLeftButtonUp += delegate { popup.IsOpen = false; if (OpensViewer(p) != (Keyboard.Modifiers == ModifierKeys.Control)) OpenViewer(p); else OpenLink(at.Url, p); };
             rows.Children.Add(row);
         }
         popup = new Popup
@@ -1376,25 +1596,52 @@ class MainWindow : Window
     }
 
     // A link from the site or from Claude: a web address only (a file or program address would run it), else the pull request.
-    void OpenLink(string url, Pr p)
+    public void OpenLink(string url, Pr p)
     {
         Uri uri;
         if (!Uri.TryCreate(url, UriKind.Absolute, out uri) || (uri.Scheme != "https" && uri.Scheme != "http")) { OpenPr(p); return; }
         try { Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true }); }
-        catch (Win32Exception e) { footer.Text = "Could not open " + uri.AbsoluteUri + ": " + e.Message; }
+        catch (Win32Exception e) { Say("Could not open " + uri.AbsoluteUri + ": " + e.Message); }
     }
 
-    void OpenPr(Pr p)
+    // Repositories (Watch.Url) the browser's account cannot see, until the next start: a click goes to the PR viewer.
+    readonly HashSet<string> unseen = new HashSet<string>();
+
+    // What a click does. A repository only Claude reads has no viewer.
+    bool OpensViewer(Pr p)
     {
+        return (settings.ClickOpens == "viewer" || unseen.Contains(p.Watch)) && HasViewer(p);
+    }
+    bool HasViewer(Pr p) { return !settings.Watches.Any(w => w.Url == p.Watch && w.Mode == "claude"); }
+
+    // other: not where a click goes, the other one.
+    void Open(Pr p, bool other = false)
+    {
+        if (OpensViewer(p) != other) OpenViewer(p); else OpenPr(p);
+    }
+
+    public void OpenPr(Pr p)
+    {
+        if (OnlyDemo()) return;
         Touch(p);
         Task.Run(() => Browser.Open(p)).ContinueWith(t =>
         {
-            if (t.IsFaulted) footer.Text = "Could not open " + p.Url + ": " + t.Exception.InnerException.Message;
+            if (t.IsFaulted) { Say("Could not open " + p.Url + ": " + t.Exception.InnerException.Message); return; }
+            if (t.Result) { if (unseen.Remove(p.Watch)) Render(); return; }
+            if (!HasViewer(p)) return;
+            unseen.Add(p.Watch);
+            Render();
+            OpenViewer(p);
+            Viewer v = viewers[p.Key];
+            v.Topmost = true; // over the browser, which Windows keeps in front
+            v.Topmost = false;
+            Say("Your browser gets \"not found\" for " + p.Repo + ": it may be signed in to another account. Opened here instead.");
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
-    void Merge(Pr p)
+    public void Merge(Pr p)
     {
+        if (OnlyDemo()) return;
         var dependents = state.Open.Where(o => o.Watch == p.Watch && o.Target == p.Source && o.Key != p.Key && o.State == "open").ToList();
         string text = "Merge “" + p.Title + "” (" + p.Repo + " " + p.Ref() + ") into " + p.Target + "?\n\nBranch " + p.Source
             + (p.SameRepo ? " is deleted after the merge." : " lives in a fork and is kept.")
@@ -1403,20 +1650,20 @@ class MainWindow : Window
         Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
         string board = w == null ? null : w.Board;
         if (board != null) text += "\n\nThen Claude moves its ticket on the board.";
-        if (Dialog.Ask(this, "Merge to target branch", text, "Merge", "Cancel") != 0) return;
-        footer.Text = "Merging " + p.Repo + " " + p.Ref() + "…";
+        if (Dialog.Ask(Front, "Merge to target branch", text, "Merge", "Cancel") != 0) return;
+        Say("Merging " + p.Repo + " " + p.Ref() + "…");
         var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
         Task.Run(() => Merger.Run(hosts, w, p, dependents)).ContinueWith(t =>
         {
             if (t.IsFaulted)
             {
-                Dialog.Ask(this, "Merge failed", p.Repo + " " + p.Ref() + " was not merged: " + t.Exception.InnerException.Message, "OK");
+                Dialog.Ask(Front, "Merge failed", p.Repo + " " + p.Ref() + " was not merged: " + t.Exception.InnerException.Message, "OK");
                 UpdateFooter();
                 return;
             }
-            footer.Text = t.Result;
+            Say(t.Result);
             if (settings.CloseReports) CloseFinished(p); // now: the ticket's session below takes its place
-            if (t.Result.StartsWith("Merged, but")) Dialog.Ask(this, "Merged", t.Result, "OK");
+            if (t.Result.StartsWith("Merged, but")) Dialog.Ask(Front, "Merged", t.Result, "OK");
             if (w != null) Poll(new List<Watch> { w }, null);
             if (board != null) AskReview(p, "merged", "Move the ticket");
         }, TaskScheduler.FromCurrentSynchronizationContext());
@@ -1424,45 +1671,48 @@ class MainWindow : Window
 
     void Assign(Pr p)
     {
-        footer.Text = "Adding you as a reviewer of " + p.Repo + " " + p.Ref() + "…";
+        if (OnlyDemo()) return;
+        Say("Adding you as a reviewer of " + p.Repo + " " + p.Ref() + "…");
         Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
         var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
         Task.Run(() => Merger.Assign(hosts, w, p)).ContinueWith(t =>
         {
             if (t.IsFaulted)
             {
-                Dialog.Ask(this, "Assign to me", "You were not added as a reviewer of " + p.Repo + " " + p.Ref() + ": " + t.Exception.InnerException.Message, "OK");
+                Dialog.Ask(Front, "Assign to me", "You were not added as a reviewer of " + p.Repo + " " + p.Ref() + ": " + t.Exception.InnerException.Message, "OK");
                 UpdateFooter();
                 return;
             }
-            footer.Text = t.Result;
+            Say(t.Result);
             if (w != null) Poll(new List<Watch> { w }, null); // it moves to Assigned
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
-    void MarkReady(Pr p)
+    void MarkDraft(Pr p, bool on)
     {
-        footer.Text = "Marking " + p.Repo + " " + p.Ref() + " ready for review…";
+        if (OnlyDemo()) return;
+        Say("Marking " + p.Repo + " " + p.Ref() + (on ? " as a draft…" : " ready for review…"));
         Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
         var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
-        Task.Run(() => Merger.Ready(hosts, w, p)).ContinueWith(t =>
+        Task.Run(() => Merger.SetDraft(hosts, w, p, on)).ContinueWith(t =>
         {
             if (t.IsFaulted)
             {
-                Dialog.Ask(this, "Mark ready for review", p.Repo + " " + p.Ref() + " is still a draft: " + t.Exception.InnerException.Message, "OK");
+                Dialog.Ask(Front, on ? "Mark as draft" : "Mark ready for review", p.Repo + " " + p.Ref() + (on ? " is not a draft: " : " is still a draft: ") + t.Exception.InnerException.Message, "OK");
                 UpdateFooter();
                 return;
             }
-            footer.Text = t.Result;
-            if (w != null) Poll(new List<Watch> { w }, null); // it leaves Drafts
+            Say(t.Result);
+            if (w != null) Poll(new List<Watch> { w }, null); // it moves in or out of Drafts
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
     // Merges each one's target branch into it. They are read again first: counts and conflicts may be minutes old. Several are listed for
     // the user's go. asked: as on screen.
-    void Sync(List<Pr> asked)
+    public void Sync(List<Pr> asked)
     {
-        if (syncing) { footer.Text = "A sync is already running."; return; }
+        if (OnlyDemo()) return;
+        if (syncing) { Say("A sync is already running."); return; }
         syncing = true;
         var keys = new HashSet<string>(asked.Select(p => p.Key));
         var watches = settings.Watches.Where(w => asked.Any(p => p.Watch == w.Url)).ToList();
@@ -1473,26 +1723,26 @@ class MainWindow : Window
             if (plan.Count == 0)
             {
                 syncing = false;
-                footer.Text = skipped.Length > 0 ? skipped : "Nothing to sync: up to date with the target branch.";
+                Say(skipped.Length > 0 ? skipped : "Nothing to sync: up to date with the target branch.");
                 return;
             }
             if (asked.Count > 1 && !ConfirmSync(plan, skipped)) { syncing = false; return; }
-            footer.Text = "Syncing " + Names(plan) + "…";
+            Say("Syncing " + Names(plan) + "…");
             var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
             Task.Run(() => Syncer.Run(hosts, watches, plan)).ContinueWith(t =>
             {
                 syncing = false;
                 if (t.IsFaulted)
                 {
-                    Dialog.Ask(this, "Sync to target branch", "The sync stopped: " + t.Exception.InnerException.Message, "OK");
+                    Dialog.Ask(Front, "Sync to target branch", "The sync stopped: " + t.Exception.InnerException.Message, "OK");
                     UpdateFooter();
                     return;
                 }
                 Synced s = t.Result;
-                footer.Text = s.Done.Count > 0 ? "Synced " + Names(s.Done) + "." : "Already up to date.";
+                Say(s.Done.Count > 0 ? "Synced " + Names(s.Done) + "." : "Already up to date.");
                 if (s.Claude.Count > 0) AskSync(s.Claude);
                 if (s.Done.Count > 0) Poll(watches.Where(w => s.Done.Any(p => p.Watch == w.Url)).ToList(), null);
-                if (s.Problems.Count > 0) Dialog.Ask(this, "Sync to target branch", "Not synced:\n" + string.Join("\n", s.Problems), "OK");
+                if (s.Problems.Count > 0) Dialog.Ask(Front, "Sync to target branch", "Not synced:\n" + string.Join("\n", s.Problems), "OK");
             }, TaskScheduler.FromCurrentSynchronizationContext());
         });
     }
@@ -1514,7 +1764,7 @@ class MainWindow : Window
             + "call for it (GitHub); one Claude session does all the others."));
         content.Children.Add(new ScrollViewer { Content = rows, MaxHeight = 340, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 6, 0, 0) });
         if (skipped.Length > 0) content.Children.Add(Ui.Para(skipped, Ui.Yellow));
-        var d = new Dialog(this, "Sync " + Names(plan) + "?", content, "Sync", "Cancel");
+        var d = new Dialog(Front, "Sync " + Names(plan) + "?", content, "Sync", "Cancel");
         d.ShowDialog();
         return d.Choice == 0;
     }
@@ -1522,14 +1772,15 @@ class MainWindow : Window
     // One Claude session for all of them, followed from each row. A row whose own session is still open keeps it, unless it is the only one.
     void AskSync(List<Pr> prs)
     {
-        footer.Text = "Starting Claude to sync " + Names(prs) + "…";
+        Say("Starting Claude to sync " + Names(prs) + "…");
         string effort = settings.ReviewEffort;
         bool inLauncher = settings.ReviewInLauncher;
-        Task.Run(() => Reviewer.StartSync(prs, effort, inLauncher)).ContinueWith(t =>
+        var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
+        Task.Run(() => Reviewer.StartSync(prs, effort, inLauncher, hosts)).ContinueWith(t =>
         {
             if (t.IsFaulted)
             {
-                Dialog.Ask(this, "Sync to target branch", "Claude could not be started: " + t.Exception.InnerException.Message, "OK");
+                Dialog.Ask(Front, "Sync to target branch", "Claude could not be started: " + t.Exception.InnerException.Message, "OK");
                 UpdateFooter();
                 return;
             }
@@ -1537,15 +1788,16 @@ class MainWindow : Window
             App.SaveState(state);
             reviewTimer.Start();
             Render();
-            footer.Text = "Claude is syncing " + Names(prs) + " " + t.Result.Where + ", with " + effort + " effort.";
+            Say("Claude is syncing " + Names(prs) + " " + t.Result.Where + ", with " + effort + " effort.");
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
     // Approve or request changes, in a dialog that names the pull request: no single misclick in the menu does either.
-    void VerdictDialog(Pr p)
+    public void VerdictDialog(Pr p)
     {
         var content = new StackPanel();
         content.Children.Add(Ui.Para("“" + p.Title + "” (" + p.Repo + " " + p.Ref() + ")"));
+        if (ToPush(p) > 0) content.Children.Add(Ui.Para("What you wrote in the PR viewer (" + ToPush(p) + " not pushed yet) is pushed first.", Ui.Yellow));
         var claude = new CheckBox { Style = (Style)FindResource("Toggle"), Margin = new Thickness(0, 8, 0, 0),
             Content = Label("With Claude", "A Claude session reads your comments and writes the review's text (to approve, it checks your comments "
                 + "were addressed first), then submits it once you agree. Without: done now, with no text.") };
@@ -1555,7 +1807,7 @@ class MainWindow : Window
             Content = Label("Close the report", "Once approved or requested (with Claude: once its new session starts), ends the finished Claude session of "
                 + "this pull request and closes its tab. Greyed when it has no finished report.") };
         content.Children.Add(close);
-        var d = new Dialog(this, "Approve or request changes", content, "Approve", "Request changes", "Cancel");
+        var d = new Dialog(Front, "Approve or request changes", content, "Approve", "Request changes", "Cancel");
         if (p.MyApproved)
         {
             d.Buttons[0].IsEnabled = false;
@@ -1568,7 +1820,20 @@ class MainWindow : Window
     // job: approve or changes. With Claude: a session that writes the text and waits for the user's go. Directly: through the API (Claude
     // when it may not), then a session that moves the ticket when the repository has a board. closeReport: once it worked, close the
     // finished report.
-    void Verdict(Pr p, string job, bool claude, bool closeReport = false)
+    async void Verdict(Pr p, string job, bool claude, bool closeReport = false)
+    {
+        bool approve = job == "approve";
+        if (Pushing(p)) { Say("Your comments are being pushed: try again in a moment."); return; }
+        if (ToPush(p) > 0 && !await Push(p)) // the review comes with its comments
+        {
+            Dialog.Ask(Front, approve ? "Approve" : "Request changes", "Some of your comments could not be pushed, so " + p.Repo + " " + p.Ref()
+                + (approve ? " was not approved." : " was left as it is.") + " They are in the PR viewer, each with the reason.", "OK");
+            return;
+        }
+        if (!OnlyDemo()) Submit(p, job, claude, closeReport);
+    }
+
+    void Submit(Pr p, string job, bool claude, bool closeReport)
     {
         bool approve = job == "approve";
         if (claude)
@@ -1578,44 +1843,96 @@ class MainWindow : Window
         }
         Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
         string board = w == null ? null : w.Board;
-        footer.Text = (approve ? "Approving " : "Requesting changes on ") + p.Repo + " " + p.Ref() + "…";
+        Say((approve ? "Approving " : "Requesting changes on ") + p.Repo + " " + p.Ref() + "…");
         var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
         Task.Run(() => approve ? Merger.Approve(hosts, w, p) : Merger.RequestChanges(hosts, w, p)).ContinueWith(t =>
         {
             if (t.IsFaulted)
             {
-                Dialog.Ask(this, approve ? "Approve" : "Request changes", (approve ? p.Repo + " " + p.Ref() + " was not approved: "
+                Dialog.Ask(Front, approve ? "Approve" : "Request changes", (approve ? p.Repo + " " + p.Ref() + " was not approved: "
                     : "Changes were not requested on " + p.Repo + " " + p.Ref() + ": ") + t.Exception.InnerException.Message, "OK");
                 UpdateFooter();
                 return;
             }
             if (closeReport) CloseFinished(p);
-            footer.Text = t.Result;
+            Say(t.Result);
             if (w != null) Poll(new List<Watch> { w }, null);
             if (board != null) AskReview(p, approve ? "approved" : "requested", "Move the ticket");
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
     // job: as Review.Job. title: the menu item, for errors. closeReport: close the finished report this session replaces.
-    void AskReview(Pr p, string job, string title, bool closeReport = false)
+    // Not a session that only looks into a pipeline: a review can still be asked for then.
+    public bool IsReport(Pr p, Review v) { return v.Job != "pipeline" || KeptOf(p).Reports.Any(r => r.Session == v.Session && r.Job != "pipeline"); }
+
+    // Claude finds out why a step of its pipeline failed. It gets what the step wrote, read here with PR Watch's login.
+    public async void FixStep(Pr p, CiStep s)
     {
-        footer.Text = "Starting Claude on " + p.Repo + " " + p.Ref() + "…";
+        if (OnlyDemo()) return;
+        Say("Reading the log of " + s.Name + "…");
+        Link link = LinkOf(p);
+        var trusted = new Dictionary<string, string>(settings.Certificates);
+        s.File = s.NoLog = null;
+        try { s.File = await Task.Run(() => StepLog.Save(StepLog.Of(s, link.Do(r => r.Log(s, trusted))))); }
+        catch (Exception e) { s.NoLog = e.Message; } // Claude is told
+        AskReview(p, "pipeline", "Ask Claude about a step", false, s);
+    }
+
+    // The user is shown a certificate Windows does not trust, and may trust that one, on that host, for the logs of its Jenkins.
+    public bool Trust(UntrustedException e)
+    {
+        if (Dialog.Ask(Front, "Trust " + e.Host + "?", "Windows does not trust this server's certificate: it may be your company's own, or someone in between. Compare it with what your browser shows, or ask who runs the server.\n\n"
+            + e.About + "\n\nPR Watch would accept this very certificate, on this server only, to read logs. It sends no login there.", "Trust it", "Cancel") != 0) return false;
+        settings.Certificates[e.Host] = e.Print;
+        App.SaveSettings(settings);
+        return true;
+    }
+
+    public string FixName(Pr p) { return (ToPush(p) > 0 ? "Push, then ask" : "Ask") + " Claude to fix the comments"; }
+
+    // Claude reads the comments on the site: what still waits here goes there first.
+    public async void FixComments(Pr p)
+    {
+        if (OnlyDemo()) return;
+        if (Pushing(p)) { Say("Your changes are still being pushed: ask again in a moment."); return; }
+        if (ToPush(p) > 0 && !await Push(p)) return; // it said why
+        AskReview(p, "fix", "Ask Claude to fix the comments");
+    }
+
+    readonly HashSet<string> starting = new HashSet<string>(); // per Pr.Key
+
+    public void AskReview(Pr p, string job, string title, bool closeReport = false, CiStep step = null, List<Finding> points = null, Action started = null)
+    {
+        if (OnlyDemo()) { if (started != null) started(); return; }
+        if (!starting.Add(p.Key)) return; // a second click
+        Say("Starting Claude on " + p.Repo + " " + p.Ref() + "…");
         string effort = settings.ReviewEffort, notes = settings.ReviewNotes;
-        bool inLauncher = settings.ReviewInLauncher;
+        bool inLauncher = settings.ReviewInLauncher, answer = settings.AnswerUnfixed;
         string board = settings.Watches.Where(w => w.Url == p.Watch).Select(w => w.Board).FirstOrDefault();
-        Task.Run(() => Reviewer.Start(p, job, effort, notes, inLauncher, board)).ContinueWith(t =>
+        var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
+        // What to fix is for the Claude that already knows the pull request, when there is one: the session of its last review, else of another job.
+        List<string> known = job != "fix" && job != "pipeline" && points == null ? new List<string>()
+            : new[] { ReviewOf(p.Key) }.Concat(KeptOf(p).Reports).Where(r => r != null && !Reviewer.Moves(r.Job) && r.Job != "sync").OrderBy(r => r.Job == null || r.Job == "review" ? 0 : 1).Select(r => r.Session).Distinct().ToList();
+        Task.Run(() => Reviewer.Start(p, job, effort, notes, answer, inLauncher, board, hosts, known, step, points)).ContinueWith(t =>
         {
+            starting.Remove(p.Key);
             if (t.IsFaulted)
             {
-                Dialog.Ask(this, title, "Claude could not be started: " + t.Exception.InnerException.Message, "OK");
+                Dialog.Ask(Front, title, "Claude could not be started: " + t.Exception.InnerException.Message, "OK");
                 UpdateFooter();
                 return;
             }
             if (closeReport) CloseFinished(p);
+            if (started != null) started();
             state.Reviews[p.Key] = t.Result;
             App.SaveState(state);
+            if (!Reviewer.Moves(job) && !KeptOf(p).Reports.Any(r => r.Session == t.Result.Session)) // its report stays readable in the viewer once the session is closed
+            {
+                KeptOf(p).Reports.Insert(0, t.Result);
+                App.SaveViewer(viewed);
+            }
             reviewTimer.Start();
-            footer.Text = "Claude is " + Doing(job) + " " + p.Repo + " " + p.Ref() + " " + t.Result.Where + ", with " + effort + " effort.";
+            Say("Claude is " + Doing(job) + " " + p.Repo + " " + p.Ref() + " " + t.Result.Where + ", with " + effort + " effort.");
             Render();
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
@@ -1623,24 +1940,26 @@ class MainWindow : Window
     // What a Claude session does to a pull request, before its name: "Claude is reviewing web #7".
     static string Doing(string job)
     {
-        return job == "fix" ? "working on the comments of" : job == "conflicts" ? "resolving the conflicts of" : job == "changes" ? "requesting changes on"
+        return job == "fix" ? "working on" : job == "pipeline" ? "looking into the pipeline of" : job == "conflicts" ? "resolving the conflicts of" : job == "changes" ? "requesting changes on"
             : job == "approve" ? "approving" : job == "sync" ? "syncing" : Reviewer.Moves(job) ? "moving the ticket of" : "reviewing";
     }
 
-    void ShowReview(Pr p, Review v)
+    public void ShowReview(Pr p, Review v)
     {
+        if (OnlyDemo()) return;
         Touch(p, "report");
         Task.Run(() => Reviewer.Show(v)).ContinueWith(t =>
         {
-            if (t.IsFaulted || !t.Result) footer.Text = "Could not bring Claude's window for " + p.Repo + " " + p.Ref() + " forward.";
+            if (t.IsFaulted || !t.Result) Say("Could not bring Claude's window for " + p.Repo + " " + p.Ref() + " forward.");
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
-    void CloseReview(Pr p, Review v)
+    public void CloseReview(Pr p, Review v)
     {
+        if (OnlyDemo()) return;
         if (!Reviewer.Close(v))
         {
-            footer.Text = "Could not close Claude's report on " + p.Repo + " " + p.Ref() + (v.Status == "busy" || v.Status == "waiting" ? ": it is working again." : ".");
+            Say("Could not close Claude's report on " + p.Repo + " " + p.Ref() + (v.Status == "busy" || v.Status == "waiting" ? ": it is working again." : "."));
             return;
         }
         foreach (string key in state.Reviews.Where(e => e.Value.Session == v.Session).Select(e => e.Key).ToList()) state.Reviews.Remove(key); // a sync has several
@@ -1713,10 +2032,11 @@ class MainWindow : Window
 
     void CheckForUpdate(bool manual)
     {
+        if (OnlyDemo()) return;
         if (updating) return;
         updating = true;
         state.LastUpdateCheck = DateTime.UtcNow;
-        if (manual) footer.Text = "Checking for update…";
+        if (manual) Say("Checking for update…");
         Task.Run(() =>
         {
             string note;
@@ -1726,9 +2046,9 @@ class MainWindow : Window
         }).ContinueWith(t =>
         {
             updating = false;
-            if (t.IsFaulted) { if (manual) Dialog.Ask(this, "Check for update", "Update failed: " + t.Exception.InnerException.Message, "OK"); return; }
+            if (t.IsFaulted) { if (manual) Dialog.Ask(Front, "Check for update", "Update failed: " + t.Exception.InnerException.Message, "OK"); return; }
             if (t.Result == null) { Restart(); return; } // updated: the new copy takes over
-            if (manual) footer.Text = t.Result;
+            if (manual) Say(t.Result);
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
@@ -1807,7 +2127,7 @@ class MainWindow : Window
             "Claude checks cost tokens, so they only run while you use this PC."));
 
         StackPanel reviews = Section("REVIEWS", "Right-click a pull request to have Claude review it, fix its comments, resolve its conflicts, approve it "
-            + "or request changes. Claude posts, pushes and submits nothing until you agree. With a board (a repository's Board… button), it also "
+            + "or request changes. Claude posts, pushes and submits nothing until you agree, unless you let it answer comments below. With a board (a repository's Board… button), it also "
             + "moves the ticket.");
         reviews.Children.Add(Choice("Approve and request changes", new[] { "dialog", "Dialog", "menu", "Menu" }, settings.ReviewActions,
             v => settings.ReviewActions = v, "Dialog: one menu item asks which, naming the pull request, so no single misclick does either. "
@@ -1842,12 +2162,24 @@ class MainWindow : Window
         notes.Children.Add(notesBox);
         notes.Children.Add(notesHint);
         reviews.Children.Add(notes);
+        reviews.Children.Add(Toggle("Answer the comments Claude does not fix", settings.AnswerUnfixed, v => settings.AnswerUnfixed = v, tip:
+            "Added to \"Ask Claude to fix the comments\": on each open thread it did not fix, it posts a short answer written the way you write, as you, "
+            + "without asking first. It still commits and pushes nothing until you agree."));
         reviews.Children.Add(Toggle("Open in Claude Launcher", settings.ReviewInLauncher, v => settings.ReviewInLauncher = v, tip:
             "When Claude Launcher runs and one of its projects is a clone of the repository, the session opens as a tab of that project's window "
             + "and Claude reads the change in that clone. Otherwise it opens in a window of its own, still in that clone when one is known."));
         reviews.Children.Add(Toggle("Close the report when its pull request closes", settings.CloseReports, v => settings.CloseReports = v, tip:
             "Once a pull request is merged or declined, its finished Claude session is ended and its tab closed. One that still works or waits "
             + "for you stays open."));
+
+        StackPanel viewer = Section("PR VIEWER", "A pull request's changes, its comments and Claude's report in one window.");
+        viewer.Children.Add(Choice("A click on a pull request opens", new[] { "site", "Its site", "viewer", "PR viewer" }, settings.ClickOpens,
+            v => settings.ClickOpens = v, "Ctrl+click opens the other one, and so does the right-click menu. When the browser says \"not found\" (signed in to an account "
+            + "that cannot see the repository), the PR viewer opens instead."));
+        viewer.Children.Add(Minutes("Look for news every", settings.ViewerMinutes, v => { settings.ViewerMinutes = v; foreach (Viewer open in viewers.Values) open.Status(); },
+            "New commits, comments and the rest, while a viewer is open. Its refresh button and F5 look at once."));
+        viewer.Children.Add(Toggle("Push my changes automatically", settings.AutoPush, v => { settings.AutoPush = v; Render(); }, tip: "On: each comment, reply, resolution and draft change goes "
+            + "to the site as you make it. Off: they stay on this PC until you click Push in the viewer. Approving or requesting changes pushes them first, either way."));
 
         StackPanel general = Section("GENERAL");
         general.Children.Add(Toggle("Always on top", settings.Topmost, v => { settings.Topmost = v; Topmost = v; }));
@@ -1861,7 +2193,7 @@ class MainWindow : Window
         Grid.SetColumn(check, 1);
         update.Children.Add(check);
         general.Children.Add(update);
-        var folder = new Button { Style = (Style)FindResource("Link"), Content = "Open the data folder", ToolTip = "settings.json and state.json",
+        var folder = new Button { Style = (Style)FindResource("Link"), Content = "Open the data folder", ToolTip = "settings.json, state.json and viewer.json",
             Margin = new Thickness(2, 6, 0, 4), HorizontalAlignment = HorizontalAlignment.Left };
         folder.Click += delegate { Directory.CreateDirectory(App.Home); Process.Start(App.Home); };
         general.Children.Add(folder);
@@ -2134,18 +2466,96 @@ class MainWindow : Window
     }
 }
 
-// "PRWatch.exe /demo <folder>": the panel with sample data, drawn offscreen to panel.png and settings.png (website, checks).
+// "PRWatch.exe /demo <folder>": the panel, its settings and the PR viewer with sample data, drawn offscreen to .png files (website, checks).
+// "PRWatch.exe /demo": the same, live: everything in the viewer works, on a site that is only in memory.
 static class Demo
 {
+    static readonly Dictionary<string, DemoRepo> sites = new Dictionary<string, DemoRepo>(); // per Pr.Key
+
+    public static DemoRepo SiteOf(Pr p)
+    {
+        DemoRepo r;
+        if (!sites.TryGetValue(p.Key, out r)) sites[p.Key] = r = new DemoRepo { Url = p.Watch, Host = "demo", Slug = "acme/demo", Kind = p.Kind };
+        return r;
+    }
+
+    public static int Run()
+    {
+        App.Demo = true;
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown, Resources = Ui.Resources() };
+        app.DispatcherUnhandledException += Program.Failed;
+        Settings s;
+        State st;
+        Sample(out s, out st);
+        s.Topmost = false;
+        var main = new MainWindow(true, s, st);
+        main.Show();
+        main.Dispatcher.BeginInvoke(new Action(() => main.OpenViewer(st.Open.First(p => p.Number == 1198)))); // once the app runs
+        app.Run();
+        return 0;
+    }
+
     public static int Render(string folder)
     {
+        App.Demo = true;
         new Application { Resources = Ui.Resources() }; // for the styles; never run
+        Settings s;
+        State st;
+        Sample(out s, out st);
+        Directory.CreateDirectory(folder);
+        var main = new MainWindow(true, s, st);
+        Save(main, Path.Combine(folder, "panel.png"));
+        main.ShowSettingsPage(true);
+        Save(main, Path.Combine(folder, "settings.png"));
+        foreach (Watch w in s.Watches)
+        {
+            Repo r = Repo.Parse(w.Url);
+            var help = new Border { Background = Ui.Card, Padding = new Thickness(22), Child = Ui.TokenHelp(r, true) };
+            help.Measure(new Size(480, double.PositiveInfinity));
+            Save(help, new Size(480, help.DesiredSize.Height), Path.Combine(folder, "token-" + r.Kind + ".png"));
+        }
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext()); // the viewer reads in the background
+        Pr sample = st.Open.First(p => p.Number == 1198);
+        var viewer = new Viewer(main, sample);
+        Fill(viewer);
+        PrDetails read = SiteOf(sample).Detail(sample, null);
+        viewer.Take(read);
+        var wait = new DispatcherFrame();
+        new DispatcherTimer(TimeSpan.FromSeconds(3), DispatcherPriority.Normal, delegate { wait.Continue = false; }, Dispatcher.CurrentDispatcher).Start();
+        Dispatcher.PushFrame(wait);
+        viewer.Show(read.Files.First(x => x.Path.EndsWith("/StreamDecoder.cs")));
+        ((Panel)viewer.Content).Background = viewer.Background; // only the content is drawn
+        Save(viewer, Path.Combine(folder, "viewer.png"));
+        return 0;
+    }
+
+    // Claude's report on the sample pull request. working: it is answering something more, a few lines at a time.
+    public static void Fill(Viewer v, bool working = false)
+    {
+        var turns = new List<Turn> { new Turn { Answer = "# Review: drop late frames\n\n## Must fix\n\n**1. No test covers a late frame**\n\nVerdict: changes requested" },
+            new Turn { Ask = Reviewer.RedoStart + "a pull request: the sample", Answer = DemoRepo.Report, At = DateTime.UtcNow.AddMinutes(-12) } };
+        v.SetReport(turns);
+        if (!working) return;
+        int n = 0;
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        timer.Tick += delegate
+        {
+            if (++n == 1) turns.Add(new Turn { Ask = "Check every caller of the decoder", Answer = "" });
+            turns[2].Answer += "Caller " + n + ": it handles a frame that is dropped.\n\nNothing to change there, its own test covers it.\n\n";
+            v.SetReport(turns);
+            if (n == 15 || !v.IsVisible) timer.Stop();
+        };
+        timer.Start();
+    }
+
+    static void Sample(out Settings settings, out State state)
+    {
         DateTime now = DateTime.UtcNow;
-        var s = new Settings { Height = 900 };
+        var s = settings = new Settings { Height = 900 };
         s.Watches.Add(new Watch { Url = "https://github.com/acme/web" });
         s.Watches.Add(new Watch { Url = "https://gitlab.com/acme/platform/api" });
         s.Watches.Add(new Watch { Url = "https://bitbucket.org/acme/engine", Mode = "claude" });
-        var st = new State();
+        var st = state = new State();
         foreach (Watch w in s.Watches) st.LastPoll[w.Url] = now.AddMinutes(-3);
         Func<int, int, string, string, string, double, Pr> pr = (site, n, title, source, target, hours) =>
         {
@@ -2170,6 +2580,8 @@ static class Demo
         Pr c = pr(2, 1204, "Rework the settings dialog layout", "feature/settings-ui", "develop", 2.6);
         c.HasReviewers = true;
         c.Saw("sam", "Sam", null);
+        c.Events.Add(new Ev { Who = "sam", Name = "Sam", Kind = "comment", At = now.AddHours(-1) });
+        c.AddUnanswered(new[] { new KeyValuePair<Ev, Comment>(c.Events[0], Comment.Of("Sam", "Much clearer. Should Cancel ask first when something was changed?", c.Url)) });
         Pr d = pr(0, 479, "Bump FFmpeg to 7.1", "chore/ffmpeg-7.1", "main", 50.3);
         d.ChangesRequested = true; d.Unresolved = 3; d.HasReviewers = true;
         d.Saw("dana", "Dana", null, "changes");
@@ -2179,7 +2591,10 @@ static class Demo
         Pr g = pr(0, 485, "Docs: describe the release flow", "docs/release-flow", "main", 1.5);
         Pr h = pr(2, 1201, "Spike: GPU timeline capture", "spike/gpu-timeline", "develop", 28.2);
         h.Draft = true;
-        foreach (Pr p in new[] { e, f }) { p.IsAuthor = false; p.IsReviewer = p.HasReviewers = true; p.Author = "dana"; }
+        foreach (Pr p in new[] { e, f }) { p.IsAuthor = false; p.IsReviewer = p.HasReviewers = true; p.Author = "dana"; p.Saw("me", "Alex", null); }
+        e.Saw("sam", "Sam", null);
+        e.Saw("lee", "Lee", null, "approve");
+        e.Events.Add(new Ev { Who = "sam", Name = "Sam", Kind = "comment", At = now.AddMinutes(-20) });
         foreach (Pr p in new[] { g, h }) { p.IsAuthor = false; p.Author = "sam"; }
         Pr i = pr(1, 93, "Pin the CI image to Ubuntu 24.04", "ci/ubuntu-24", "develop", 20);
         i.State = "merged"; i.ClosedAt = now.AddHours(-2);
@@ -2188,22 +2603,10 @@ static class Demo
         st.Open.AddRange(new[] { a, b, c, d, e, f, g, h });
         st.Closed.AddRange(new[] { i, j });
         s.Hidden.Add(h.Key);
-        st.Reviews[e.Key] = new Review { Worked = true, Status = "busy" };
-        st.Reviews[f.Key] = new Review { Worked = true, Status = "idle" };
+        st.Reviews[e.Key] = new Review { Session = "e", Started = now.AddMinutes(-12), Worked = true, Status = "idle" };
+        st.Reviews[f.Key] = new Review { Session = "f", Started = now.AddMinutes(-2), Worked = true, Status = "busy" };
         s.ReviewNotes = "Thread safety and error handling first. We target C++17.";
-        Directory.CreateDirectory(folder);
-        var main = new MainWindow(true, s, st);
-        Save(main, Path.Combine(folder, "panel.png"));
-        main.ShowSettingsPage(true);
-        Save(main, Path.Combine(folder, "settings.png"));
-        foreach (Watch w in s.Watches)
-        {
-            Repo r = Repo.Parse(w.Url);
-            var help = new Border { Background = Ui.Card, Padding = new Thickness(22), Child = Ui.TokenHelp(r, true) };
-            help.Measure(new Size(480, double.PositiveInfinity));
-            Save(help, new Size(480, help.DesiredSize.Height), Path.Combine(folder, "token-" + r.Kind + ".png"));
-        }
-        return 0;
+        s.ViewerMinutes = 1; // its new commit comes in soon
     }
 
     static void Save(Window w, string file) { Save((FrameworkElement)w.Content, new Size(w.Width, w.Height), file); }

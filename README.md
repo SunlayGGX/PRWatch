@@ -14,11 +14,15 @@ which one needs you.
   themselves after a day.
 - Each row: title, the author's picture (their name when there is none; on your own pull requests, its reviewers' instead, ringed
   green when they approved and red when they requested changes), repository and number, branch → target, how long it has been open,
-  unresolved comments, and its review state (*Approved* green, *Changes requested* red, *Not reviewed* gray). Click the unresolved
-  comments count to list the open threads (first comment, 3 lines at most); click one to open the pull request at that comment.
+  open comments, and its review state (*Approved* green, *Changes requested* red, *Commented* yellow: someone wrote without a
+  verdict, *Not reviewed* gray). Open comments are the unresolved threads, and the general comments, which GitHub and GitLab let
+  nobody resolve, until the author writes something after them. Click their count to list them (first comment, 3 lines at most);
+  click one to open the pull request at that comment.
   A click anywhere else closes the list.
 - **Click** a pull request: the browser tab already showing it comes forward (found with UI Automation in Chrome, Edge, Brave, Vivaldi,
-  Opera, Firefox), or a new tab opens.
+  Opera, Firefox), or a new tab opens. **Ctrl+click** opens it in the PR viewer; *Settings > PR viewer* swaps the two, and the
+  right-click menu has the one a click does not open. When the browser says *not found* (signed in to an account that cannot see
+  the repository), the PR viewer opens instead, and at once for that repository until PR Watch restarts.
 - **Right-click > Assign to me** (pull requests nobody reviews yet) adds you as a reviewer; where GitHub refuses a self-requested
   review, it assigns you instead. Through the API with your login, else Claude does it.
 - **Right-click > Approve or request changes…** (pull requests you did not write) opens a dialog that names the pull request, with
@@ -37,7 +41,7 @@ which one needs you.
   - *Effort* (low to max, default high), passed as `--effort` to that session only: other Claude sessions keep theirs.
   - *What Claude should focus on*: text added to every review request.
   - *Open it in Claude Launcher*: when Claude Launcher runs and one of its projects is a clone of the repository (matched by git
-    remote), the session opens as a tab of that project's Windows Terminal window, in that clone. Otherwise it opens in a new
+    remote, also when that one still has the address the repository had before it moved), the session opens as a tab of that project's Windows Terminal window, in that clone. Otherwise it opens in a new
     console (your default terminal), in that clone when one is known, else in PR Watch's data folder.
   - *Close the report when its pull request closes* (default off): once merged or declined, its finished session is ended and its tab
     closed. One that still works or waits for you stays open.
@@ -48,7 +52,9 @@ which one needs you.
 - **Right-click > Ask Claude to fix the comments** (pull requests you wrote) opens the same kind of session, which works through the
   review comments: it checks out the branch in your clone (and stops to ask if the clone has uncommitted changes), investigates
   each open comment, fixes what needs fixing, runs the tests, and reports what it did per comment. It commits, pushes, replies to
-  or resolves comments only when you ask it to in that session. Same effort, Claude Launcher and progress icon as reviews.
+  or resolves comments only when you ask it to in that session. Same effort, Claude Launcher and progress icon as reviews. With
+  *Answer the comments Claude does not fix* on (Settings > Reviews), it also posts a short answer, written the way you write, on
+  each open thread it did not fix, without asking first.
 - **Right-click > Ask Claude to resolve conflicts** (pull requests you wrote that have conflicts) opens the same kind of session,
   whose first message is `Resolve conflicts blocking PR <url>`: it checks out the branch in your clone (asking first if the clone
   has uncommitted changes), merges the target branch in (asking first if the repository rebases instead), resolves each conflict
@@ -81,10 +87,68 @@ which one needs you.
   repository is still checked and pops up, whichever is shown, and popups name the organisation. In *All*, each row's
   repository starts with its organisation, in that organisation's color; Settings lists the repositories under each.
 - Drafts go to a folded *Drafts* row at the bottom of their group, like *Hidden* (a hidden draft stays in *Hidden*).
-- **Right-click > Mark ready for review** (your own drafts only) takes it out of draft. Through the API with your login, else Claude
-  does it.
+- **Right-click > Mark ready for review** takes your own draft out of draft, **Mark as draft** makes your pull request one. Through
+  the API with your login, else Claude does it.
 - **Right-click > Mute notifications** (pull requests nobody reviews yet) stops its no-reviewer popups, marked *Muted* on the row,
   until **Right-click > Unmute notifications**. Remembered across restarts.
+
+## PR viewer
+
+**Ctrl+click** or **Right-click > Open in PR viewer** opens a pull request in its own window, to review it without the site. It needs an API login (see
+*Access*): a repository that only Claude reads has no viewer.
+
+![PR viewer](docs/viewer.png)
+
+- **Files**: a tree with *All*, *To view* and *Viewed*, and how many are viewed. Check a file or a single change (hunk) as **Viewed**:
+  the change leaves *To view*, with the comments and extra lines around it, for *Viewed*. A file in both shows a different part in
+  each; *All* shows everything, viewed changes folded. A file is viewed once all its changes are; unchecking the file unchecks them
+  all. When new commits come in, only what they changed is unviewed, marked with a red arrow, and *Changed since you viewed it* shows
+  only what is new. Viewed marks stay on this PC.
+- **Changes**: unified or *Side by side*, *Whole file*, *Ignore spaces*, and more lines around each change on demand. *Show fewer* undoes
+  the last step there, *Hide extra lines* all of them (on the bar for one place, at the top for the whole file).
+- **Comments**: the **+** on a line, or drag over the line numbers for several, then C. *Suggest a change* puts those lines in a
+  suggestion block. Reply, **Edit** what you wrote (posted or not), and **Resolve** or reopen a thread.
+- **Was it handled?** Each comment says whether the code around it changed since it was written. *See what changed* shows it
+  under the comment, *Whole file since then* for the file.
+- **Claude's review**: each finding of the report is a card on its line, and all of them are on the *Claude* page with the rest of the
+  report, the small ones too (nits, nice to have), numbered or not. *Comment…* turns one into a comment you can edit, *Dismiss* puts it away. *Answer Claude…*, on a finding or under the report,
+  opens a private chat with a copy of the session that wrote it. The page follows the report while Claude writes; scroll away to stop it,
+  back to its end to go on.
+- **Answer what Claude found**: choose *Fix*, *Ignore* or *Explain* on each finding, and say more next to it if you like: how to fix it, why
+  you ignore it, what to explain. A reason to ignore is checked: Claude drops the point, or raises it again. Without one, it drops it
+  unchecked. *Ask Claude*, at the bottom once you chose something, sends all of it to the session that wrote the report, as for the comments
+  below. It commits and pushes only once you say so. Your choices and texts are kept when you close the window.
+- **Next version of the report**: *Redo the report* sends your choices too, then Claude writes it again with what is left: the points still
+  *Unanswered*, those you asked to explain, in more detail, and those it does not agree to ignore. What it fixed or dropped is left out.
+- **Claude's verdict**, *Ready to merge* or *Changes requested*, shows at the top of the window and of the report. It says so when commits
+  came after it.
+- **Status**: who reviews it and what each did (approved, requested changes, commented, nothing yet), and each step of its pipeline. Click a
+  step to read its log: it opens where it went wrong, the arrows go from one error to the next. *Ask Claude to fix it* on a failed step gives
+  Claude that log: the session of the last report goes on with it, a new one starts when there is none. It pushes only once you say so. On
+  someone else's pull request it is *Ask Claude why*, and changes nothing. A step that ran on a Jenkins is read there without a login; when
+  Windows does not trust that server's certificate, PR Watch shows it and asks you first.
+- **Claude's sessions** on the pull request are listed on the *Claude* page, each with *Show its window* and *Close it*.
+- **Fix the comments** (yours): *Actions > Ask Claude to fix the comments*, once they are written. What was not pushed yet is pushed first,
+  then the session of the last report goes on with them, in its window, closed and opened again for it. A new one starts when there is none.
+- **Ask Claude about a comment**: *Ask Claude…* under a comment opens a chat right there. A hidden Claude looks into it (the pull
+  request, the code, other pull requests tied to it) and proposes a fix or only an answer. Talk it over: nothing of the chat goes on the
+  site. *Go ahead* lets it fix the code in a temporary git worktree of your clone, never in your folder, commit and push; its answer,
+  written the way you write, is then posted on the comment and the chat closes. *Post the answer* when no code has to change.
+- **Ask Claude about lines**: right-click a line, or the lines you chose, to ask what they do, where they are used, what they could
+  break, or anything else. The chat opens under them; Claude only reads there.
+- **Search**: drag over a part of a line to highlight it (double-click: a word), then **Ctrl+F** finds it in the file, unchanged lines
+  too, and **Ctrl+Shift+F** in the changes of every file, on *All*, with the lines found listed on the left. Both are in the
+  right-click menu of a line. Enter or F3 goes to the next one, with Shift to the previous one, Esc closes the search.
+- A chat's Claude lives as long as the chat: closing the chat, the window or PR Watch ends it. What your Claude Code settings do not
+  allow by themselves is asked in the chat (*Allow*, *Refuse*). It is not a report: nothing of it shows on the *Claude* page.
+- **Draft**: marked before the title. *Mark ready for review* or *Mark as draft* on yours, pushed as the rest.
+- **Push**: comments, replies, resolves and draft changes wait on this PC, marked *Not pushed*, until you click **Push**, or go at once with *Push
+  automatically* (in the viewer, or Settings). What the site refuses stays, with the reason. Approving or requesting changes pushes
+  them first, and does nothing if one is refused.
+- **Header**: how many commits the branch is behind its target, *Sync* and *Merge* on yours, *Approve or request changes* on others',
+  the chain that copies the link, and *Actions*: the rest of the panel's right-click menu.
+- It reads the site again every 5 minutes while open (Settings > PR viewer), and on F5. Keys: V viewed and next file, J/K files, N/P comments, C comment,
+  Ctrl+Enter saves it, Ctrl+F and Ctrl+Shift+F search.
 
 ## Icons
 
@@ -93,7 +157,7 @@ Pull requests you wrote:
   retargets the open pull requests based on its branch, then deletes the branch (kept when it lives in a fork). With a board,
   Claude then moves its ticket (see *Boards*).
 - green with a yellow core: approved, but checks are running or failed, or there are conflicts.
-- yellow: no review yet. Red: changes requested.
+- yellow: no verdict yet. Red: changes requested.
 
 Pull requests you review: white while your review is awaited, green once you approved, commented or requested changes (white again
 when the author answers you).
@@ -142,7 +206,7 @@ token never grants more than your account has: merging also needs your account t
 - Organization with single sign-on: *Configure SSO* next to the token, then *Authorize*.
 - Fine-grained token instead, if your organization requires one: Resource owner: the account or organization that owns the
   repositories. Repository access: the repositories you watch. Repository permissions: *Pull requests* Read and write, *Contents*
-  Read and write (merge, delete the branch), *Commit statuses* Read-only, *Checks* Read-only (*Metadata* Read-only comes by
+  Read and write (merge, delete the branch), *Commit statuses* Read-only, *Checks* Read-only, *Actions* Read-only (the logs of the pipeline's steps; *Metadata* Read-only comes by
   itself). The organization may have to approve it before it works.
 
 **GitLab** (gitlab.com or your own server): avatar > Edit profile > Personal access tokens > Add new token.
@@ -152,10 +216,11 @@ token never grants more than your account has: merging also needs your account t
 **Bitbucket Cloud**: Atlassian account settings > Security > Create and manage API tokens > *Create API token with scopes*
 (not the plain *Create API token*).
 - Name: `PR Watch`. Expiry: up to a year. App: *Bitbucket*.
-- Scopes, these five only:
+- Scopes, these six only:
   - `read:user:bitbucket`: who you are
   - `read:repository:bitbucket`: checks and conflicts
   - `write:repository:bitbucket`: delete the branch after a merge
+  - `read:pipeline:bitbucket`: the steps of Bitbucket Pipelines and their logs
   - `read:pullrequest:bitbucket`: pull requests and comments
   - `write:pullrequest:bitbucket`: merge and retarget
 - Enter it in PR Watch with the email of your Atlassian account: Bitbucket's API takes the two together.
@@ -172,6 +237,7 @@ one PR Watch runs at a time: starting it again brings the running one forward in
 - `settings.json`: repositories, tokens (encrypted), popups, intervals, window place.
 - `state.json`: every pull request with what you were told about it, closed ones, last checks. Rewritten after each check and every
   minute, so a restart shows the last state at once and catches up (events while it was off pop up).
+- `viewer.json`: what the PR viewer keeps: viewed marks, comments not pushed yet, dismissed findings and your answers to the others.
 - `errors.log`: unexpected errors, if any.
 
 One PR Watch per Windows session: starting it again brings the running one forward.
@@ -192,10 +258,13 @@ self-test (`PRWatch.exe /selftest`), and writes the installer `dist\PRWatchSetup
 the defaults). A release is tagged `v<version>` and carries `PRWatchSetup.exe` and `PRWatch.exe` (the updater downloads the latter).
 
 Other switches: `PRWatch.exe /poll <url>` prints what one repository reads as (output redirected), `PRWatch.exe /demo <folder>`
-draws the panel with sample data to `panel.png` and `settings.png`.
+draws the panel and the PR viewer with sample data to `panel.png`, `settings.png` and `viewer.png`, `PRWatch.exe /demo` opens them with the
+same sample data, on a site that is only in memory (it can run next to the real one; a new commit arrives after 50 seconds, and a
+comment that says "refuse me" is refused).
 
 ## Limits (0.7.0)
 
 - Bitbucket Server / Data Center is not read through its API (Claude can read it).
 - First 50 open pull requests per GitHub repository, 100 per GitLab project.
 - GitHub team review requests do not count as yours.
+- PR viewer: posted comments can't be deleted there, suggestions are applied on the site, images are not shown.
