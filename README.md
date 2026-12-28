@@ -56,6 +56,13 @@ which one needs you.
   start a session that only moves it (after a merge: review to Testing, say). Claude moves it, not PR Watch: it learns the board's columns, transitions
   and rules first, through its MCP connector or API, else in the browser, and asks you when it can't tell. Without a board,
   nothing changes.
+- **Right-click > Sync to target branch** (pull requests you wrote) merges the target branch into the pull request's branch and pushes
+  it. Right-click the **Author** title to sync all of them, or **Drafts** under it to sync your drafts; you see the list first.
+  - Pull requests with conflicts are skipped, and so are those already up to date.
+  - Waterfalls go from the root to the tip: a pull request that targets another one's branch is synced after it.
+  - GitHub does it through its API. GitLab's API only rebases, which rewrites the branch, and Bitbucket Cloud has no call for it: one
+    Claude session gets the whole list, whatever the repositories, and works in temporary git worktrees, not in your folders.
+- The arrow and number on a row: how many commits its branch is behind its target (Bitbucket: counted up to 500).
 - **Right-click > Copy link**, or the chain button that shows when you point at a pull request, copies its link.
 - The last pull request you acted on (opened, right-clicked, its report or comments read...) has an orange border, and the button
   you used on it is tinted. Remembered across restarts.
@@ -183,7 +190,7 @@ the defaults). A release is tagged `v<version>` and carries `PRWatchSetup.exe` a
 Other switches: `PRWatch.exe /poll <url>` prints what one repository reads as (output redirected), `PRWatch.exe /demo <folder>`
 draws the panel with sample data to `panel.png` and `settings.png`.
 
-## Limits (0.5.0)
+## Limits (0.6.0)
 
 - Bitbucket Server / Data Center is not read through its API (Claude can read it).
 - First 50 open pull requests per GitHub repository, 100 per GitLab project.
