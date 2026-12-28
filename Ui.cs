@@ -772,6 +772,7 @@ class MainWindow : Window
         if (r.NeedsAccess) state.NeedAccess.Add(url);
         if (r.Open == null) return; // nothing read: the last known PRs stay
         var before = state.Open.Where(p => p.Watch == url).ToDictionary(p => p.Number);
+        var ended = new List<Pr>();
         foreach (Pr p in r.Open)
         {
             Pr old;
@@ -786,9 +787,11 @@ class MainWindow : Window
             old.ClosedAt = now;
             state.Closed.RemoveAll(c => c.Key == old.Key);
             state.Closed.Add(old);
+            ended.Add(old);
         }
         state.Open.RemoveAll(p => p.Watch == url);
         state.Open.AddRange(r.Open);
+        if (settings.CloseReports) foreach (Pr p in ended) CloseFinished(p);
     }
 
     // Popups due now; closed PRs older than a day go.
@@ -1407,6 +1410,7 @@ class MainWindow : Window
                 return;
             }
             footer.Text = t.Result;
+            if (settings.CloseReports) CloseFinished(p); // now: the ticket's session below takes its place
             if (t.Result.StartsWith("Merged, but")) Dialog.Ask(this, "Merged", t.Result, "OK");
             if (w != null) Poll(new List<Watch> { w }, null);
             if (board != null) AskReview(p, "merged", "Move the ticket");
@@ -1541,6 +1545,11 @@ class MainWindow : Window
             Content = Label("With Claude", "A Claude session reads your comments and writes the review's text (to approve, it checks your comments "
                 + "were addressed first), then submits it once you agree. Without: done now, with no text.") };
         content.Children.Add(claude);
+        Review report = Reviewer.Closable(state, p.Key);
+        var close = new CheckBox { Style = (Style)FindResource("Toggle"), Margin = new Thickness(0, 8, 0, 0), IsEnabled = report != null && report.Status == "idle",
+            Content = Label("Close the report", "Once approved or requested (with Claude: once its new session starts), ends the finished Claude session of "
+                + "this pull request and closes its tab. Greyed when it has no finished report.") };
+        content.Children.Add(close);
         var d = new Dialog(this, "Approve or request changes", content, "Approve", "Request changes", "Cancel");
         if (p.MyApproved)
         {
@@ -1548,17 +1557,18 @@ class MainWindow : Window
             d.Buttons[0].ToolTip = "You already approved it.";
         }
         d.ShowDialog();
-        if (d.Choice == 0 || d.Choice == 1) Verdict(p, d.Choice == 0 ? "approve" : "changes", claude.IsChecked == true);
+        if (d.Choice == 0 || d.Choice == 1) Verdict(p, d.Choice == 0 ? "approve" : "changes", claude.IsChecked == true, close.IsChecked == true);
     }
 
     // job: approve or changes. With Claude: a session that writes the text and waits for the user's go. Directly: through the API (Claude
-    // when it may not), then a session that moves the ticket when the repository has a board.
-    void Verdict(Pr p, string job, bool claude)
+    // when it may not), then a session that moves the ticket when the repository has a board. closeReport: once it worked, close the
+    // finished report.
+    void Verdict(Pr p, string job, bool claude, bool closeReport = false)
     {
         bool approve = job == "approve";
         if (claude)
         {
-            AskReview(p, job, approve ? "Approve with Claude" : "Request changes with Claude");
+            AskReview(p, job, approve ? "Approve with Claude" : "Request changes with Claude", closeReport);
             return;
         }
         Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
@@ -1574,14 +1584,15 @@ class MainWindow : Window
                 UpdateFooter();
                 return;
             }
+            if (closeReport) CloseFinished(p);
             footer.Text = t.Result;
             if (w != null) Poll(new List<Watch> { w }, null);
             if (board != null) AskReview(p, approve ? "approved" : "requested", "Move the ticket");
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
-    // job: as Review.Job. title: the menu item, for errors.
-    void AskReview(Pr p, string job, string title)
+    // job: as Review.Job. title: the menu item, for errors. closeReport: close the finished report this session replaces.
+    void AskReview(Pr p, string job, string title, bool closeReport = false)
     {
         footer.Text = "Starting Claude on " + p.Repo + " " + p.Ref() + "…";
         string effort = settings.ReviewEffort, notes = settings.ReviewNotes;
@@ -1595,6 +1606,7 @@ class MainWindow : Window
                 UpdateFooter();
                 return;
             }
+            if (closeReport) CloseFinished(p);
             state.Reviews[p.Key] = t.Result;
             App.SaveState(state);
             reviewTimer.Start();
@@ -1630,6 +1642,15 @@ class MainWindow : Window
         App.SaveState(state);
         if (state.Reviews.Count == 0) reviewTimer.Stop();
         Render();
+    }
+
+    // Closes a pull request's report if it is finished: one that works or waits for the user stays.
+    void CloseFinished(Pr p)
+    {
+        Review v = Reviewer.Closable(state, p.Key);
+        if (v == null) return;
+        Reviewer.Update(v);
+        if (v.Status == "idle") CloseReview(p, v);
     }
 
     // Follows the Claude sessions reviewing PRs: their icon changes when one finishes, and goes when its window closes.
@@ -1819,6 +1840,9 @@ class MainWindow : Window
         reviews.Children.Add(Toggle("Open in Claude Launcher", settings.ReviewInLauncher, v => settings.ReviewInLauncher = v, tip:
             "When Claude Launcher runs and one of its projects is a clone of the repository, the session opens as a tab of that project's window "
             + "and Claude reads the change in that clone. Otherwise it opens in a window of its own, still in that clone when one is known."));
+        reviews.Children.Add(Toggle("Close the report when its pull request closes", settings.CloseReports, v => settings.CloseReports = v, tip:
+            "Once a pull request is merged or declined, its finished Claude session is ended and its tab closed. One that still works or waits "
+            + "for you stays open."));
 
         StackPanel general = Section("GENERAL");
         general.Children.Add(Toggle("Always on top", settings.Topmost, v => { settings.Topmost = v; Topmost = v; }));

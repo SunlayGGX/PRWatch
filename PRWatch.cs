@@ -97,6 +97,7 @@ class Settings
     public List<string> Muted = new List<string>(); // Pr.Key of unassigned pull requests whose no-reviewer popups are off
     public string ReviewEffort = "high", ReviewNotes = ""; // "Ask Claude to review": effort of that session only, and what to focus on
     public bool ReviewInLauncher = true; // open it in Claude Launcher's window for the repository's clone, when Claude Launcher runs
+    public bool CloseReports; // when a pull request is merged or declined, close its finished report
     // Approve and request changes: "dialog" (one menu item opens a dialog that asks which) or "menu" (a submenu each, with Claude or directly)
     public string ReviewActions = "dialog";
     public string Org; // the organisation shown, or null: all. Only the panel: every one is checked and pops up whichever is shown.
@@ -1684,6 +1685,15 @@ static class Reviewer
     // Over: its session was seen and is gone (a few checks in a row, files are rewritten), or never showed up within 3 minutes.
     public static bool Over(Review v) { return v.Status == null && (v.Worked ? v.Misses >= 3 : DateTime.UtcNow - v.Started > TimeSpan.FromMinutes(3)); }
 
+    // The report of a pull request, when closing it takes nothing from others: null if none, not finished once, or a sync's that another
+    // open pull request still shows.
+    public static Review Closable(State s, string key)
+    {
+        Review v;
+        if (!s.Reviews.TryGetValue(key, out v) || !v.Worked) return null;
+        return s.Reviews.Any(e => e.Key != key && e.Value.Session == v.Session && s.Open.Any(p => p.Key == e.Key)) ? null : v;
+    }
+
     // Ends a session that is done, which closes its tab or window. False when it is not idle (it may have been given more work) or
     // cannot be reached.
     public static bool Close(Review v)
@@ -2334,6 +2344,16 @@ static class SelfTest
         st.LastPoll["x"] = t0;
         State back = J.Parse<State>(J.Write(st));
         check(back.Open[0].Events.Count == 2 && back.Open[0].SeenEventAt == n.SeenEventAt && back.LastPoll["x"] == t0, "state round trip");
+
+        // Two reports: one of a single pull request, one of a sync of two.
+        var reports = new State();
+        foreach (string key in new[] { "a", "b", "c" }) reports.Open.Add(new Pr { Key = key });
+        reports.Reviews["a"] = new Review { Session = "1", Worked = true };
+        reports.Reviews["b"] = reports.Reviews["c"] = new Review { Session = "2", Worked = true };
+        check(Reviewer.Closable(reports, "a") != null && Reviewer.Closable(reports, "x") == null && Reviewer.Closable(reports, "b") == null, "closable reports");
+        reports.Open.RemoveAll(x => x.Key == "c");
+        reports.Reviews["a"].Worked = false;
+        check(Reviewer.Closable(reports, "b") != null && Reviewer.Closable(reports, "a") == null, "closable once finished and not shared");
 
         foreach (string f in fails) Console.WriteLine("FAIL " + f);
         Console.WriteLine(fails.Count == 0 ? "self-test passed" : fails.Count + " failed");
