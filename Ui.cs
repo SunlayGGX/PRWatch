@@ -925,6 +925,7 @@ class MainWindow : Window
 
     void Render()
     {
+        foreach (Pr p in state.Open) p.TakenOver = settings.TakesOver(p); // just read, or just changed by the user
         foreach (string key in viewers.Keys.ToList()) viewers[key].PrChanged(state.Open.Concat(state.Closed).FirstOrDefault(p => p.Key == key));
         heading.Text = Ui.Spaced(showSettings ? "SETTINGS" : "PR WATCH");
         gear.Content = showSettings ? "" : "";
@@ -1126,7 +1127,7 @@ class MainWindow : Window
         head.ContextMenu = menu;
     }
 
-    // marks: settings.Hidden or settings.Muted.
+    // marks: settings.Hidden, settings.Muted or settings.Unlocked.
     void Mark(List<string> marks, Pr p, bool on)
     {
         marks.Remove(p.Key);
@@ -1165,7 +1166,7 @@ class MainWindow : Window
             var conflict = Ui.Glyph("", 12, Ui.Red); // warning sign, under the state
             conflict.HorizontalAlignment = HorizontalAlignment.Center;
             conflict.Margin = new Thickness(0, icon != null ? 6 : 0, 0, 0);
-            conflict.ToolTip = "Conflicts with " + p.Target + (p.IsAuthor ? ". Right-click > Ask Claude to resolve conflicts." : ".");
+            conflict.ToolTip = "Conflicts with " + p.Target + (p.CanChange ? ". Right-click > Ask Claude to resolve conflicts." : ".");
             status.Children.Add(conflict);
         }
         if (status.Children.Count > 0) grid.Children.Add(status);
@@ -1211,7 +1212,7 @@ class MainWindow : Window
             add(comments);
             if (p.Behind >= 0)
                 add(Meta("\uE74B", Look.Behind(p), p.Behind > 0 ? Ui.Sub : Ui.Dim, p.Behind == 0 ? "Up to date with " + p.Target
-                    : Look.Behind(p) + " commit" + (p.Behind == 1 ? "" : "s") + " behind " + p.Target + (p.IsAuthor && !p.Conflicts ? ". Right-click > Sync to target branch." : ".")));
+                    : Look.Behind(p) + " commit" + (p.Behind == 1 ? "" : "s") + " behind " + p.Target + (p.CanChange && !p.Conflicts ? ". Right-click > Sync to target branch." : ".")));
             add(ReviewPill(p));
             if (p.Draft) add(Ui.Pill("Draft", Ui.White, Ui.Hex("#6E7681"))); // solid, as GitHub's: a draft must stand out
             if (p.Group() == "unassigned" && !p.Draft && !hidden && settings.Muted.Contains(p.Key))
@@ -1275,8 +1276,8 @@ class MainWindow : Window
         if (!closed && p.Group() == "unassigned") item("Assign to me", () => Assign(p));
         Viewer viewer = inViewer ? viewers[p.Key] : null; // there it waits for Push, as the rest
         bool draft = viewer == null ? p.Draft : viewer.IsDraft;
-        if (!closed && p.IsAuthor) item(draft ? "Mark ready for review" : "Mark as draft", () => { if (viewer == null) MarkDraft(p, !draft); else viewer.SetDraft(!draft); });
-        if (!closed && p.IsAuthor && !p.Conflicts) item("Sync to target branch", () => Sync(new List<Pr> { p }));
+        if (!closed && p.CanChange) item(draft ? "Mark ready for review" : "Mark as draft", () => { if (viewer == null) MarkDraft(p, !draft); else viewer.SetDraft(!draft); });
+        if (!closed && p.CanChange && !p.Conflicts) item("Sync to target branch", () => Sync(new List<Pr> { p }));
         if (!closed && !p.IsAuthor)
         {
             if (settings.ReviewActions == "menu")
@@ -1301,10 +1302,11 @@ class MainWindow : Window
         bool report = review != null && IsReport(p, review);
         if (review != null) item(report ? "See agent report" : "See Claude on the pipeline", () => ShowReview(p, review));
         if (!closed && !report) item("Ask Claude to review", () => AskReview(p, "review", "Ask Claude to review"));
-        if (!closed && p.IsAuthor) item(FixName(p), () => FixComments(p));
+        if (!closed && p.CanChange) item(FixName(p), () => FixComments(p));
         // Whenever it has conflicts, even with another Claude session on it: the new one is followed instead.
-        if (!closed && p.IsAuthor && p.Conflicts) item("Ask Claude to resolve conflicts", () => AskReview(p, "conflicts", "Ask Claude to resolve conflicts"));
+        if (!closed && p.CanChange && p.Conflicts) item("Ask Claude to resolve conflicts", () => AskReview(p, "conflicts", "Ask Claude to resolve conflicts"));
         if (!inViewer) item("Copy link", () => CopyLink(p)); // a button there
+        if (!inViewer && !closed && Lockable(p)) item(p.TakenOver ? "Lock changes" : "Unlock changes…", () => SetLock(p, !p.TakenOver)); // a button there too
         if (!inViewer) item(hidden ? "Unhide" : "Hide PR", () => Mark(settings.Hidden, p, !hidden));
         bool muted = settings.Muted.Contains(p.Key);
         // Drafts and hidden ones are muted by design.
@@ -1312,6 +1314,21 @@ class MainWindow : Window
         menu.Opened += delegate { menuOpen = true; Touch(p); };
         menu.Closed += delegate { menuOpen = false; };
         return menu;
+    }
+
+    // Someone else's: locked, or unlocked for this one. With ChangeOthers there is nothing to unlock.
+    public bool Lockable(Pr p) { return !p.IsAuthor && !settings.ChangeOthers; }
+
+    public void SetLock(Pr p, bool unlock)
+    {
+        string who = p.AuthorName ?? p.Author ?? "its author";
+        if (unlock && Dialog.Ask(Front, "Unlock " + who + "'s pull request?", "You did not write " + p.Repo + " " + p.Ref() + ": keeping it up to date is up to " + who + ".\n\n"
+            + "Unlock it only to take the work over: " + who + " left, or is away and it cannot wait. You can then sync it, mark it as a draft or ready, and ask Claude to fix it or resolve its conflicts. "
+            + "What is pushed goes on their branch, " + p.Source + ".", "Unlock", "Cancel") != 0) return;
+        Mark(settings.Unlocked, p, unlock);
+        Say(p.Repo + " " + p.Ref() + (unlock ? " is unlocked: you can change it." : " is locked again."));
+        Watch w = settings.Watches.FirstOrDefault(x => x.Url == p.Watch);
+        if (unlock && !App.Demo && p.Kind == "bitbucket" && w != null && w.Mode != "claude") Poll(new List<Watch> { w }, null); // its conflicts were not read so far
     }
 
     // ---- PR viewer ----
@@ -1718,7 +1735,7 @@ class MainWindow : Window
         var watches = settings.Watches.Where(w => asked.Any(p => p.Watch == w.Url)).ToList();
         Poll(watches.Where(w => w.Mode != "claude").ToList(), () => // Claude's reads cost, and take minutes
         {
-            List<Pr> prs = state.Open.Where(p => keys.Contains(p.Key) && p.IsAuthor).ToList(), plan = Syncer.Plan(prs), clash = prs.Where(p => p.Conflicts).ToList();
+            List<Pr> prs = state.Open.Where(p => keys.Contains(p.Key) && p.CanChange).ToList(), plan = Syncer.Plan(prs), clash = prs.Where(p => p.Conflicts).ToList();
             string skipped = clash.Count == 0 ? "" : "Skipped, conflicts to resolve first: " + string.Join(", ", clash.Select(p => p.Repo + " " + p.Ref())) + ".";
             if (plan.Count == 0)
             {
@@ -1903,6 +1920,7 @@ class MainWindow : Window
 
     public void AskReview(Pr p, string job, string title, bool closeReport = false, CiStep step = null, List<Finding> points = null, Action started = null)
     {
+        if (!p.CanChange && (job == "conflicts" || (job == "fix" && points == null) || (points != null && points.Any(f => f.Choice.Do == "fix")))) { Say(p.Repo + " " + p.Ref() + " is locked: changing it is up to its author."); return; }
         if (OnlyDemo()) { if (started != null) started(); return; }
         if (!starting.Add(p.Key)) return; // a second click
         Say("Starting Claude on " + p.Repo + " " + p.Ref() + "…");
@@ -2165,6 +2183,9 @@ class MainWindow : Window
         reviews.Children.Add(Toggle("Answer the comments Claude does not fix", settings.AnswerUnfixed, v => settings.AnswerUnfixed = v, tip:
             "Added to \"Ask Claude to fix the comments\": on each open thread it did not fix, it posts a short answer written the way you write, as you, "
             + "without asking first. It still commits and pushes nothing until you agree."));
+        reviews.Children.Add(Toggle("Let me change others' pull requests", settings.ChangeOthers, v => { settings.ChangeOthers = v; Render(); }, tip:
+            "For who picks up the work of others. On: sync, draft, and asking Claude to fix or resolve conflicts are offered on every pull request, as on yours. "
+            + "Off: only on yours, and on those you unlock one by one (the lock in the PR viewer, or right-click > Unlock changes)."));
         reviews.Children.Add(Toggle("Open in Claude Launcher", settings.ReviewInLauncher, v => settings.ReviewInLauncher = v, tip:
             "When Claude Launcher runs and one of its projects is a clone of the repository, the session opens as a tab of that project's window "
             + "and Claude reads the change in that clone. Otherwise it opens in a window of its own, still in that clone when one is known."));

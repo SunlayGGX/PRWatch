@@ -89,6 +89,11 @@ which one needs you.
 - Drafts go to a folded *Drafts* row at the bottom of their group, like *Hidden* (a hidden draft stays in *Hidden*).
 - **Right-click > Mark ready for review** takes your own draft out of draft, **Mark as draft** makes your pull request one. Through
   the API with your login, else Claude does it.
+- **Others' pull requests are their author's to change**: syncing, *Mark as draft*, and asking Claude to fix comments, points of a report,
+  a failed step or conflicts are offered on yours only. Did the author leave, or is it urgent while they are away? **Right-click > Unlock
+  changes…**, or the lock at the top of the PR viewer, offers them on that one, after asking you if it is on purpose; the same place locks it
+  again. If you often pick up the work of others, Settings > Reviews > *Let me change others' pull requests* offers them on all.
+  *Merge to target branch* stays on yours.
 - **Right-click > Mute notifications** (pull requests nobody reviews yet) stops its no-reviewer popups, marked *Muted* on the row,
   until **Right-click > Unmute notifications**. Remembered across restarts.
 
@@ -115,7 +120,7 @@ which one needs you.
   opens a private chat with a copy of the session that wrote it. The page follows the report while Claude writes; scroll away to stop it,
   back to its end to go on.
 - **Answer what Claude found**: choose *Fix*, *Ignore* or *Explain* on each finding, and say more next to it if you like: how to fix it, why
-  you ignore it, what to explain. A reason to ignore is checked: Claude drops the point, or raises it again. Without one, it drops it
+  you ignore it, what to explain. On someone else's pull request: *Ignore* or *Ask*, unless you unlocked it. A reason to ignore is checked: Claude drops the point, or raises it again. Without one, it drops it
   unchecked. *Ask Claude*, at the bottom once you chose something, sends all of it to the session that wrote the report, as for the comments
   below. It commits and pushes only once you say so. Your choices and texts are kept when you close the window.
 - **Next version of the report**: *Redo the report* sends your choices too, then Claude writes it again with what is left: the points still
@@ -133,7 +138,8 @@ which one needs you.
 - **Ask Claude about a comment**: *Ask Claude…* under a comment opens a chat right there. A hidden Claude looks into it (the pull
   request, the code, other pull requests tied to it) and proposes a fix or only an answer. Talk it over: nothing of the chat goes on the
   site. *Go ahead* lets it fix the code in a temporary git worktree of your clone, never in your folder, commit and push; its answer,
-  written the way you write, is then posted on the comment and the chat closes. *Post the answer* when no code has to change.
+  written the way you write, is then posted on the comment and the chat closes. *Post the answer* when no code has to change. On someone
+  else's pull request it only proposes an answer, unless you unlocked it before you opened the chat.
 - **Ask Claude about lines**: right-click a line, or the lines you chose, to ask what they do, where they are used, what they could
   break, or anything else. The chat opens under them; Claude only reads there.
 - **Search**: drag over a part of a line to highlight it (double-click: a word), then **Ctrl+F** finds it in the file, unchanged lines
@@ -146,7 +152,7 @@ which one needs you.
   automatically* (in the viewer, or Settings). **Discard…** next to it gives up what waits, all of it or what you leave ticked. What the
   site refuses stays, with the reason. Approving or requesting changes pushes them first, and does nothing if one is refused.
 - **Header**: how many commits the branch is behind its target, *Sync* and *Merge* on yours, *Approve or request changes* on others',
-  the chain that copies the link, and *Actions*: the rest of the panel's right-click menu.
+  the lock that lets you change one of theirs, the chain that copies the link, and *Actions*: the rest of the panel's right-click menu.
 - It reads the site again every 5 minutes while open (Settings > PR viewer), and on F5. Keys: V viewed and next file, J/K files, N/P comments, C comment,
   Ctrl+Enter saves it, Ctrl+F and Ctrl+Shift+F search.
 
@@ -163,7 +169,7 @@ Pull requests you review: white while your review is awaited, green once you app
 when the author answers you).
 
 A red warning sign under the icon: the pull request conflicts with its target branch (on yours, **Right-click > Ask Claude to
-resolve conflicts**). Bitbucket is checked for conflicts on the pull requests you wrote only.
+resolve conflicts**). Bitbucket is checked for conflicts on the pull requests you wrote, or unlocked, only.
 
 ## Popups (Settings, each can be switched off; *Windows popups* switches them all)
 

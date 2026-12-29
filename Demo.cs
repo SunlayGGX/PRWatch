@@ -326,7 +326,8 @@ class DemoClaude
             Act("Bash", "Read the pull request's changes");
             Act("Grep", "Dropped");
             Say(said.Remove(said.IndexOf("</comment>")).Contains("Shouldn't a flush") ? "The comment is right. `Flush` empties the queue, but `Dropped` keeps counting from the stream before: the overlay (`src/ui/StatsOverlay.cs:8`) then shows frames nobody waited for.\n\n"
-                + "I would set `Dropped` back to 0 in `Flush`, and add a test. `Decoded` has the same problem, but it was so before this pull request: I would leave it.\n\nShall I?"
+                + (chat.Tree == null ? "<answer>Right: `Flush` should set `Dropped` back to 0, the overlay counts the stream before otherwise.</answer>"
+                : "I would set `Dropped` back to 0 in `Flush`, and add a test. `Decoded` has the same problem, but it was so before this pull request: I would leave it.\n\nShall I?")
                 : "No code to change: the last commit already does what it asks for.\n\n<answer>Done in the last push, `LateFrames` decides with a tolerance.</answer>");
         }
         else if (said.StartsWith("You are a copy"))

@@ -1080,7 +1080,7 @@ class Viewer : Window
         Pr of = pr;
         string effort = settings.ReviewEffort;
         var hosts = new Dictionary<string, HostAuth>(settings.Hosts);
-        var chat = new Chat(at, a => Dispatcher.BeginInvoke(a), c => App.Demo ? new DemoClaude(c).Take : Reviewer.Open(c, of, effort, hosts), (c, text) => first(c, text) + Reviewer.Moved(c.Former));
+        var chat = new Chat(at, a => Dispatcher.BeginInvoke(a), c => App.Demo ? new DemoClaude(c).Take : Reviewer.Open(c, of, effort, hosts), (c, text) => first(c, text) + Reviewer.Moved(c.Former), pr.CanChange);
         ChatBox box = null;
         Button close = main.IconButton("\uE711", "Close the chat: this Claude ends with it", () => { if (MayClose(box)) { EndChat(box, true); Draw(); } });
         close.Width = close.Height = 22;
@@ -1146,6 +1146,7 @@ class Viewer : Window
     void GoAhead(ChatBox box)
     {
         if (box.Chat.Answer != null) { PostAnswer(box); return; }
+        if (!pr.CanChange) { Say("This pull request is locked again: changing its code is up to its author."); return; }
         box.Went = true;
         box.Chat.Send("Go ahead: change the code as you propose, commit, push, then give the answer to post.");
     }
@@ -1751,6 +1752,7 @@ class Viewer : Window
         ChatBox chatting = chats.FirstOrDefault(c => c.Box.IsKeyboardFocused);
         var telling = Keyboard.FocusedElement as TextBox; // more about the answer to a finding
         if (telling != null && !choiceRows.Values.Contains(telling.Tag)) telling = null;
+        Rights();
         if (finding && findAll) Find();
         DrawHeader();
         DrawNav();
@@ -1815,8 +1817,21 @@ class Viewer : Window
     void DrawChoiceBar()
     {
         List<Finding> all = pr.State == "open" ? Answered() : new List<Finding>();
-        choiceCount.Text = string.Join("  ·  ", new[] { "fix", "ignore", "explain" }.Select(what => new { what, n = all.Count(f => kept.Choices[f.Mark].Do == what) }).Where(x => x.n > 0).Select(x => x.n + " to " + x.what));
+        choiceCount.Text = string.Join("  ·  ", new[] { "fix", "ignore", "explain" }.Select(what => new { what, n = all.Count(f => kept.Choices[f.Mark].Do == what) }).Where(x => x.n > 0).Select(x => x.n + " to " + (x.what == "explain" ? Explain.ToLowerInvariant() : x.what)));
         choiceBar.Visibility = all.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // The user explains nothing to who wrote the code: there it is a question.
+    string Explain { get { return pr.CanChange ? "Explain" : "Ask"; } }
+
+    // Once the user may change the pull request, or no longer: what to answer to a finding is not the same.
+    bool? could;
+    void Rights()
+    {
+        if (could == pr.CanChange) return;
+        could = pr.CanChange;
+        choiceRows.Clear();
+        if (!pr.CanChange) foreach (Choice c in kept.Choices.Values.Where(c => c.Do == "fix")) c.Do = null; // what was written stays
     }
 
     // What to answer to a finding: a list to choose from, then a text to say more, whose meaning depends on the choice.
@@ -1838,9 +1853,9 @@ class Viewer : Window
         Button list = null;
         Action show = () =>
         {
-            list.Content = (c.Do == null ? (c.Sent == null ? "Unanswered" : "Sent: " + c.Sent) : c.Do == "fix" ? "Fix" : c.Do == "ignore" ? "Ignore" : "Explain") + "  ▾";
+            list.Content = (c.Do == null ? (c.Sent == null ? "Unanswered" : "Sent: " + (c.Sent == "explain" ? Explain.ToLowerInvariant() : c.Sent)) : c.Do == "fix" ? "Fix" : c.Do == "ignore" ? "Ignore" : Explain) + "  ▾";
             list.Margin = new Thickness(0, c.Do != null ? 7 : 0, 10, 0); // on the first line of the text
-            empty.Text = c.Do == "fix" ? "How to fix it (optional)" : c.Do == "ignore" ? "Why (optional): Claude checks your reason. Without one, it drops the point unchecked" : "What to explain (optional): without a question, Claude goes into more detail";
+            empty.Text = c.Do == "fix" ? "How to fix it (optional)" : c.Do == "ignore" ? "Why (optional): Claude checks your reason. Without one, it drops the point unchecked" : (pr.CanChange ? "What to explain" : "What to ask") + " (optional): without a question, Claude goes into more detail";
             empty.Visibility = box.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             more.Visibility = c.Do != null ? Visibility.Visible : Visibility.Collapsed;
         };
@@ -1862,9 +1877,9 @@ class Viewer : Window
                 };
                 menu.Items.Add(i);
             };
-            item("Fix", "fix");
+            if (pr.CanChange) item("Fix", "fix");
             item("Ignore", "ignore");
-            item("Explain", "explain");
+            item(Explain, "explain");
             item("Unanswered", null);
             menu.IsOpen = true;
         });
@@ -1969,7 +1984,7 @@ class Viewer : Window
             if (pr.Reviewers.Count > 0) add(ToStatus(main.Faces(pr)));
             Draft change = DraftChange;
             if (change != null) add(Ui.Pill(change.Error != null ? "Not pushed: " + change.Error : (IsDraft ? "Draft" : "Ready for review") + ", not pushed", change.Error != null ? Ui.Red : Ui.Yellow, Ui.PillBack));
-            if (pr.IsAuthor)
+            if (pr.CanChange)
             {
                 bool on = !IsDraft;
                 Button mark = LinkButton(on ? "Mark as draft" : "Mark ready for review", settings.AutoPush ? null : "Goes to the site when you push", () => SetDraft(on));
@@ -1989,8 +2004,8 @@ class Viewer : Window
             if (newest.Behind >= 0)
             {
                 add(MainWindow.Meta("\uE74B", newest.Behind == 0 ? "Up to date with " + pr.Target : Look.Behind(newest) + " commit" + (newest.Behind == 1 ? "" : "s") + " behind " + pr.Target,
-                    newest.Behind > 0 ? Ui.Yellow : Ui.Dim, newest.Behind > 0 && !pr.IsAuthor ? "Its author can sync it" : null));
-                if (newest.Behind > 0 && pr.IsAuthor && !pr.Conflicts) add(LinkButton("Sync", "Merges " + pr.Target + " into " + pr.Source + " and pushes it", () => main.Sync(new List<Pr> { pr })));
+                    newest.Behind > 0 ? Ui.Yellow : Ui.Dim, newest.Behind > 0 && !pr.CanChange ? "Its author can sync it" : null));
+                if (newest.Behind > 0 && pr.CanChange && !pr.Conflicts) add(LinkButton("Sync", "Merges " + pr.Target + " into " + pr.Source + " and pushes it", () => main.Sync(new List<Pr> { pr })));
             }
         }
 
@@ -1999,6 +2014,13 @@ class Viewer : Window
         Ui.Detach(spinner);
         put(main.IconButton("", "Refresh (F5)", RefreshAll));
         ((Button)buttons.Children[0]).Content = spinner;
+        if (isOpen && main.Lockable(pr))
+        {
+            Button bolt = main.IconButton(pr.TakenOver ? "\uE785" : "\uE72E", pr.TakenOver ? "Unlocked: you can change this pull request, though you did not write it. Click to lock it again"
+                : "Locked: changing this pull request is up to its author. Click to take it over", () => main.SetLock(pr, !pr.TakenOver));
+            if (pr.TakenOver) bolt.Foreground = Ui.Yellow;
+            put(bolt);
+        }
         put(main.LinkIcon(pr));
         put(main.IconButton("\uE8A7", "Open on the site", () => main.OpenPr(pr)));
         Button actions = null;
@@ -2622,7 +2644,7 @@ class Viewer : Window
         var foot = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
         Action<Button> put = b => { b.Margin = new Thickness(0, 0, 6, 0); b.Padding = new Thickness(12, 3, 12, 4); b.FontSize = 12; foot.Children.Add(b); };
         if (d.CanReply && writing == null) put(Plain("Reply", null, () => Write(new Draft { Kind = "reply", On = d.Id, Note = d.Notes[0].Id }, true, "Reply")));
-        if (chat == null && pr.State == "open") put(Plain("Ask Claude…", "Opens a chat here: Claude looks into this comment and proposes a fix or an answer. Nothing is changed or posted until you agree.", () => AskClaude(d)));
+        if (chat == null && pr.State == "open") put(Plain("Ask Claude…", "Opens a chat here: Claude looks into this comment and proposes " + (pr.CanChange ? "a fix or an answer" : "an answer") + ". Nothing is changed or posted until you agree.", () => AskClaude(d)));
         if (d.CanResolve)
         {
             Button resolve = Plain(resolved ? "Reopen" : "Resolve", null, () => { open.Remove(id); Resolve(d, !resolved); });
@@ -2804,8 +2826,8 @@ class Viewer : Window
         Action<string, string, Action> put = (name, tip, act) => { Button b = Plain(name, tip, act); b.Margin = new Thickness(0, 0, 8, 6); row.Children.Add(b); };
         if (now != null && !reports.Any(r => r.Review.Session == now.Session)) put("Show Claude's window", "Where it works, and where you can talk to it", () => main.ShowReview(pr, now));
         if ((now == null || !main.IsReport(pr, now)) && pr.State == "open") put("Ask Claude to review", null, () => main.AskReview(pr, "review", "Ask Claude to review"));
-        if (pr.State == "open" && pr.IsAuthor) put(main.FixName(pr), "By the Claude of the last report, which knows the pull request: its window opens again with that request. A new one when there is none.", () => main.FixComments(pr));
-        if (pr.State == "open" && pr.IsAuthor && pr.Conflicts) put("Ask Claude to resolve conflicts", null, () => main.AskReview(pr, "conflicts", "Ask Claude to resolve conflicts"));
+        if (pr.State == "open" && pr.CanChange) put(main.FixName(pr), "By the Claude of the last report, which knows the pull request: its window opens again with that request. A new one when there is none.", () => main.FixComments(pr));
+        if (pr.State == "open" && pr.CanChange && pr.Conflicts) put("Ask Claude to resolve conflicts", null, () => main.AskReview(pr, "conflicts", "Ask Claude to resolve conflicts"));
         pageBody.Children.Add(row);
         if (reports.Count == 0) pageBody.Children.Add(Ui.Para("No report yet. Claude's report shows here as it writes it, and each thing it finds shows in the code too, on its line.", Ui.Sub));
         for (int i = 0; i < reports.Count; i++) DrawReport(reports[i], now, i == 0);
@@ -2874,7 +2896,7 @@ class Viewer : Window
         row.Children.Add(site);
         if (bad && pr.State == "open")
         {
-            Button ask = Plain(pr.IsAuthor ? "Ask Claude to fix it" : "Ask Claude why", (pr.IsAuthor ? "Claude looks for the cause and fixes it; it pushes only once you say so. " : "Claude looks for the cause and proposes a fix; it changes nothing. ")
+            Button ask = Plain(pr.CanChange ? "Ask Claude to fix it" : "Ask Claude why", (pr.CanChange ? "Claude looks for the cause and fixes it; it pushes only once you say so. " : "Claude looks for the cause and proposes a fix; it changes nothing. ")
                 + "In a window of its own, that you can talk to: the one of its report when there is one.", () => main.FixStep(pr, s));
             ask.Padding = new Thickness(12, 3, 12, 4);
             ask.FontSize = 12;

@@ -29,7 +29,7 @@ class Chat
     public readonly Draft At; // what it is about: a comment (On; Kind reply), a report or one of its findings (On; Kind finding), or lines
     public readonly string Session = Guid.NewGuid().ToString();
     public string Fork; // the session it goes on from, as a copy of it that knows all it read; null: a new one
-    public readonly string Tree; // not on lines: the folder where Claude may check the branch out to fix it, away from the user's own
+    public readonly string Tree; // the folder where Claude may check the branch out to fix it, away from the user's own; null: it only reads
     public string Folder, Former; // the user's clone it runs in, or null; the address that clone still has when the repository moved
     public readonly List<Said> Talk = new List<Said>();
     public bool Working, Gone; // Gone: Claude Code stopped or never started
@@ -46,13 +46,13 @@ class Chat
     IntPtr job;
     string error;
 
-    public Chat(Draft at, Action<Action> post, Func<Chat, Action<string>> open, Func<Chat, string, string> first)
+    public Chat(Draft at, Action<Action> post, Func<Chat, Action<string>> open, Func<Chat, string, string> first, bool changes = true)
     {
         At = at;
         this.post = post;
         this.open = open;
         this.first = first;
-        if (at.On != null) Tree = Path.Combine(Path.GetTempPath(), "prwatch-" + Session.Substring(0, 8));
+        if (at.On != null && changes) Tree = Path.Combine(Path.GetTempPath(), "prwatch-" + Session.Substring(0, 8));
     }
 
     public bool Answers { get { return At.Kind == "reply"; } } // what it finds is posted on the comment
@@ -324,7 +324,7 @@ class ChatBox
         if (more && Box.IsKeyboardFocused) Box.Dispatcher.BeginInvoke(new Action(() => Element.BringIntoView()), DispatcherPriority.Background); // it grew: its buttons may be out of sight
         doing.Text = Chat.Gone ? "stopped" : Chat.Waits ? "needs your go" : Chat.Working ? (Chat.Doing ?? "working…") : Chat.Talk.Count == 0 ? "only you see this chat" : "your turn  ·  only you see this chat";
         doing.ToolTip = doing.Text;
-        go.Visibility = Chat.Answers && !Chat.Gone && !Chat.Working && Chat.Talk.Any(s => s.Who == "claude") ? Visibility.Visible : Visibility.Collapsed;
+        go.Visibility = Chat.Answers && (Chat.Tree != null || Chat.Answer != null) && !Chat.Gone && !Chat.Working && Chat.Talk.Any(s => s.Who == "claude") ? Visibility.Visible : Visibility.Collapsed;
         go.Content = Chat.Answer != null ? "Post the answer" : "Go ahead: fix, push, answer";
         go.ToolTip = Chat.Answer != null ? "Posts it on the comment, as you, and closes this chat"
             : "Claude does what it proposed: it changes the code, commits and pushes to the pull request's branch. Its answer is then posted on the comment, as you, and this chat closes.";
