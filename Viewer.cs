@@ -1817,7 +1817,7 @@ class Viewer : Window
     void DrawChoiceBar()
     {
         List<Finding> all = pr.State == "open" ? Answered() : new List<Finding>();
-        choiceCount.Text = string.Join("  ·  ", new[] { "fix", "ignore", "explain" }.Select(what => new { what, n = all.Count(f => kept.Choices[f.Mark].Do == what) }).Where(x => x.n > 0).Select(x => x.n + " to " + (x.what == "explain" ? Explain.ToLowerInvariant() : x.what)));
+        choiceCount.Text = string.Join("  ·  ", new[] { "fix", "ignore", "explain", "investigate" }.Select(what => new { what, n = all.Count(f => kept.Choices[f.Mark].Do == what) }).Where(x => x.n > 0).Select(x => x.n + " to " + (x.what == "explain" ? Explain.ToLowerInvariant() : x.what)));
         choiceBar.Visibility = all.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -1853,9 +1853,10 @@ class Viewer : Window
         Button list = null;
         Action show = () =>
         {
-            list.Content = (c.Do == null ? (c.Sent == null ? "Unanswered" : "Sent: " + (c.Sent == "explain" ? Explain.ToLowerInvariant() : c.Sent)) : c.Do == "fix" ? "Fix" : c.Do == "ignore" ? "Ignore" : Explain) + "  ▾";
+            list.Content = (c.Do == null ? (c.Sent == null ? "Unanswered" : "Sent: " + (c.Sent == "explain" ? Explain.ToLowerInvariant() : c.Sent)) : c.Do == "fix" ? "Fix" : c.Do == "ignore" ? "Ignore" : c.Do == "investigate" ? "Investigate" : Explain) + "  ▾";
             list.Margin = new Thickness(0, c.Do != null ? 7 : 0, 10, 0); // on the first line of the text
-            empty.Text = c.Do == "fix" ? "How to fix it (optional)" : c.Do == "ignore" ? "Why (optional): Claude checks your reason. Without one, it drops the point unchecked" : (pr.CanChange ? "What to explain" : "What to ask") + " (optional): without a question, Claude goes into more detail";
+            empty.Text = c.Do == "fix" ? "How to fix it (optional)" : c.Do == "ignore" ? "Why (optional): Claude checks your reason. Without one, it drops the point unchecked"
+                : c.Do == "investigate" ? "What to investigate, or how (optional): Claude reproduces the problem, or checks the code around it, to be sure it is real" : (pr.CanChange ? "What to explain" : "What to ask") + " (optional): without a question, Claude goes into more detail";
             empty.Visibility = box.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             more.Visibility = c.Do != null ? Visibility.Visible : Visibility.Collapsed;
         };
@@ -1880,6 +1881,7 @@ class Viewer : Window
             if (pr.CanChange) item("Fix", "fix");
             item("Ignore", "ignore");
             item(Explain, "explain");
+            item("Investigate", "investigate");
             item("Unanswered", null);
             menu.IsOpen = true;
         });
@@ -1896,7 +1898,7 @@ class Viewer : Window
 
     Button Redo()
     {
-        return Plain("Redo the report", "Claude writes a new version of its report: the points you have not answered, those you asked it to explain, with more detail, and those you ignore for a reason it does not agree with. "
+        return Plain("Redo the report", "Claude writes a new version of its report: the points you have not answered, those you asked it to explain, with more detail, or to investigate, unless they prove wrong, and those you ignore for a reason it does not agree with. "
             + "What it fixed, and what you ignore or dismissed, is left out. Your choices are sent with it.", () => SendChoices(true));
     }
 

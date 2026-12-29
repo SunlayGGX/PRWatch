@@ -2245,23 +2245,28 @@ static class Reviewer
             + string.Join("\n", points.Where(f => which(f.Choice)).Select(f => "\n<point" + (f.Number == null ? "" : " number=\"" + f.Number + "\"") + (string.IsNullOrEmpty(f.Section) ? "" : " section=\"" + f.Section.Replace('"', '\'') + "\"")
                 + (f.Path == null ? "" : " place=\"" + f.Path + ":" + f.Line + (f.To > f.Line ? "-" + f.To : "") + "\"") + ">\n"
                 + (f.Title + "\n" + (f.Text.Length > room ? f.Text.Substring(0, room) + "…" : f.Text)).Trim() + "\n</point>" + (string.IsNullOrWhiteSpace(f.Choice.Say) ? "" : "\n" + say + f.Choice.Say.Trim())));
-        bool fix = points.Any(f => f.Choice.Do == "fix"), drop = !redo && points.All(f => f.Choice.Drops);
+        bool fix = points.Any(f => f.Choice.Do == "fix"), investigate = points.Any(f => f.Choice.Do == "investigate"), drop = !redo && points.All(f => f.Choice.Drops);
         return (redo ? RedoStart : PointsStart) + (p.IsAuthor ? "my" : "a") + " pull request: " + p.Url + "\n" + About(r, p)
             + Whose(p) + (drop ? "" : (fix ? Checkout(r, p, clone) : Reading(r, p, clone) + "\n") + "Commits may have come since the review: read the code as it is now.\n")
             + (redo ? "Do what I ask for each point below, then write your report again, as its next version." : "Do what I ask for each point below, and nothing else.")
             + part("I have not decided on these yet: they stay in the report, as the code is now. Leave one out only if the code solved it since, and say so.", "", c => c.Do == null && c.Sent == null)
             + part("You explained these at my request and I have not decided yet: they stay in the report, with your explanations in them.", "", c => c.Do == null && c.Sent == "explain")
+            + part("You investigated these at my request and I have not decided yet: they stay in the report, with what you found in them, except those you proved wrong.", "", c => c.Do == null && c.Sent == "investigate")
             + part("You fixed these, or I gave you a reason to ignore them. They stay out of the report, unless the problem is still there.", "", c => c.Do == null && (c.Sent == "fix" || c.Sent == "ignore"))
             + part("Drop these, they do not matter to me. Do not check them, do not argue, and do not bring them up again.", "", c => c.Drops)
             + part("I would ignore these, for the reason I give under each. Check that reason against the code and think your point over with it. When it holds, say so in a line and drop the point. When the problem is still there, "
                 + "raise it again and tell me what my reason misses.", "My reason: ", c => c.Do == "ignore" && !c.Drops)
             + part("Explain these, I do not understand them well enough to decide. Go further than the review does: what the code does today, what goes wrong and when, with an example, and what happens if I leave it. "
                 + "When I ask something under a point, answer that first. Change no code for them.", "What I want explained: ", c => c.Do == "explain")
+            + part("Investigate these thoroughly, I want to be sure they are real before I decide. Do not take the review's word for it, try to prove it wrong. Reproduce the problem when you can, with a test or by running the code, in a temporary "
+                + "folder or git worktree away from my folder, that you remove after." + (p.IsAuthor ? "" : " The code is not mine: read what it does before you run it.") + " When you cannot, follow the code around it: what calls it, with which values, and what already prevents the problem. "
+                + "Where I say what to investigate or how, do that first. Then tell me if the point is confirmed, wrong (drop it) or still not sure, with the proof: what you ran and what it gave, or the lines that show it. Fix nothing for them.",
+                "What I want investigated: ", c => c.Do == "investigate")
             + part("Fix these, in the style of the code around them. Where I say how I want one fixed, do it that way; if that cannot work or breaks something else, tell me before you do it otherwise. When a point turns out to be wrong, "
                 + "or needs a decision from me, leave the code as it is and tell me why. Build and run the tests when the project has them.", "How I want it fixed: ", c => c.Do == "fix")
-            + "\n\n" + (drop ? "Just tell me they are dropped." : (redo ? "Then write the whole report, laid out as the last one: what is left of these points, " + Laid + ". A point that stays keeps its number. Put what I asked you to explain in the point itself. "
+            + "\n\n" + (drop ? "Just tell me they are dropped." : (redo ? "Then write the whole report, laid out as the last one: what is left of these points, " + Laid + ". A point that stays keeps its number. Put what I asked you to explain, or what you found when I asked you to investigate, in the point itself. "
                 + "Add a point only for a problem that commits brought since. List what you fixed at the end, under the heading Fixed. " + Verdict + "\n" : "Then answer point by point, in one message, naming each by its number or its title" + (fix ? "; for a fix, what you changed, with file and line" : "") + ".\n")
-                + (fix ? "Do not commit, push or post anything until I ask you to." : "Change, commit, push and post nothing."));
+                + (fix ? "Do not commit, push or post anything until I ask you to." : investigate ? "Change nothing outside of your temporary folder. Commit, push and post nothing." : "Change, commit, push and post nothing."));
     }
 
     public const string PipelineStart = "A step of the pipeline failed on ";
@@ -3158,10 +3163,13 @@ static class SelfTest
         string dropped = replied(new List<Finding> { point("ignore", null, "c") }), explained = replied(new List<Finding> { point("explain", "why 5 s?", "c") });
         check(!dropped.Contains("etch") && !dropped.Contains("trello") && dropped.EndsWith("Just tell me they are dropped.") && explained.Contains("Do not check out") && explained.Contains("What I want explained: why 5 s?")
             && explained.EndsWith("Change, commit, push and post nothing."), "points that change nothing");
+        string looked = replied(new List<Finding> { point("investigate", " run it twice\n", "c") });
+        check(looked.Contains("Do not check out") && !looked.Contains("trello") && Regex.IsMatch(looked, @"(?s)Investigate these[^<]*<point>\nc\n</point>\nWhat I want investigated: run it twice\n")
+            && looked.EndsWith("Change nothing outside of your temporary folder. Commit, push and post nothing."), "points to investigate");
         string again = Reviewer.FirstMessage(Repo.Parse("https://github.com/acme/web"), mineToFix, "review", "", true, null, false, null, new List<Finding> { point(null, null, "a"), new Finding { Title = "", Text = "b", Choice = new Choice { Sent = "explain" } },
-            new Finding { Title = "", Text = "c", Choice = new Choice { Sent = "fix" } }, point("ignore", null, "d") });
+            new Finding { Title = "", Text = "c", Choice = new Choice { Sent = "fix" } }, point("ignore", null, "d"), new Finding { Title = "", Text = "e", Choice = new Choice { Sent = "investigate" } } });
         check(again.StartsWith(Reviewer.RedoStart) && Reviewer.AsksReview(again) && Reviewer.Wrote(again) && !Reviewer.Wrote("and now?") && again.Contains("Verdict: changes requested")
-            && Regex.IsMatch(again, @"(?s)I have not decided on these[^<]*<point>\na\n</point>\n\nYou explained these[^<]*<point>\nb\n</point>\n\nYou fixed these[^<]*<point>\nc\n</point>\n\nDrop these[^<]*<point>\nd\n</point>\n\nThen write the whole report"), "a new version of the report");
+            && Regex.IsMatch(again, @"(?s)I have not decided on these[^<]*<point>\na\n</point>\n\nYou explained these[^<]*<point>\nb\n</point>\n\nYou investigated these[^<]*<point>\ne\n</point>\n\nYou fixed these[^<]*<point>\nc\n</point>\n\nDrop these[^<]*<point>\nd\n</point>\n\nThen write the whole report"), "a new version of the report");
         string answerPrompt = Reviewer.FixPrompt(Repo.Parse("https://github.com/acme/web"), mineToFix, true, true);
         check(!fixPrompt.Contains("post a reply") && fixPrompt.Contains("push, reply to or resolve comments until") && answerPrompt.Contains("post a reply in the thread on GitHub")
             && answerPrompt.Contains("the words I would use") && answerPrompt.EndsWith("resolve threads or reply to those you fixed until I ask you to."), "fix prompt that also answers");

@@ -600,7 +600,7 @@ class Finding
     }
 }
 
-// What the user answers to a finding. Do: fix, ignore or explain, null: unanswered, it is still being thought over. Say: more about it. Sent: the last Do that Claude got.
+// What the user answers to a finding. Do: fix, ignore, explain or investigate, null: unanswered, it is still being thought over. Say: more about it. Sent: the last Do that Claude got.
 class Choice
 {
     public string Do, Say, Sent;

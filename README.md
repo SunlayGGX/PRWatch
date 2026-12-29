@@ -119,12 +119,14 @@ which one needs you.
   report, the small ones too (nits, nice to have), numbered or not. *Comment…* turns one into a comment you can edit, *Dismiss* puts it away. *Answer Claude…*, on a finding or under the report,
   opens a private chat with a copy of the session that wrote it. The page follows the report while Claude writes; scroll away to stop it,
   back to its end to go on.
-- **Answer what Claude found**: choose *Fix*, *Ignore* or *Explain* on each finding, and say more next to it if you like: how to fix it, why
-  you ignore it, what to explain. On someone else's pull request: *Ignore* or *Ask*, unless you unlocked it. A reason to ignore is checked: Claude drops the point, or raises it again. Without one, it drops it
-  unchecked. *Ask Claude*, at the bottom once you chose something, sends all of it to the session that wrote the report, as for the comments
+- **Answer what Claude found**: choose *Fix*, *Ignore*, *Explain* or *Investigate* on each finding, and say more next to it if you like: how to fix it, why
+  you ignore it, what to explain, what to investigate or how. On someone else's pull request: *Ignore*, *Ask* or *Investigate*, unless you unlocked it.
+  *Investigate* makes Claude sure of its finding: it reproduces the problem, or checks the code around it, and says if the finding holds, with the proof.
+  A reason to ignore is checked: Claude drops the point, or raises it again. Without one, it drops it unchecked. *Ask Claude*, at the bottom once you chose something, sends all of it to the session that wrote the report, as for the comments
   below. It commits and pushes only once you say so. Your choices and texts are kept when you close the window.
 - **Next version of the report**: *Redo the report* sends your choices too, then Claude writes it again with what is left: the points still
-  *Unanswered*, those you asked to explain, in more detail, and those it does not agree to ignore. What it fixed or dropped is left out.
+  *Unanswered*, those you asked to explain, in more detail, or to investigate, unless they prove wrong, and those it does not agree to ignore. What it fixed
+  or dropped is left out.
 - **Claude's verdict**, *Ready to merge* or *Changes requested*, shows at the top of the window and of the report. It says so when commits
   came after it.
 - **Status**: who reviews it and what each did (approved, requested changes, commented, nothing yet), and each step of its pipeline. Click a
