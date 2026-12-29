@@ -260,8 +260,9 @@ powershell -File build.ps1
 ```
 
 Uses the C# compiler that ships with Windows (.NET Framework 4.x, WPF): no SDK, no package. It writes `build\PRWatch.exe`, runs its
-self-test (`PRWatch.exe /selftest`), and writes the installer `dist\PRWatchSetup.exe` (also the uninstaller; `/quiet` installs with
-the defaults). A release is tagged `v<version>` and carries `PRWatchSetup.exe` and `PRWatch.exe` (the updater downloads the latter).
+self-test (`PRWatch.exe /selftest`), and copies it to `dist\PRWatchSetup.exe`: the same file, which installs itself when it has that name
+(`/quiet`: with the defaults). `PRWatch.exe /uninstall` removes it. A release is tagged `v<version>` and carries `PRWatchSetup.exe` and
+`PRWatch.exe` (the updater downloads the latter).
 
 Other switches: `PRWatch.exe /poll <url>` prints what one repository reads as (output redirected), `PRWatch.exe /demo <folder>`
 draws the panel and the PR viewer with sample data to `panel.png`, `settings.png` and `viewer.png`, `PRWatch.exe /demo` opens them with the

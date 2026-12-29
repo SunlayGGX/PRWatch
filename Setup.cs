@@ -1,6 +1,7 @@
-// PR Watch installer and uninstaller, per user (no admin rights unless the folder needs them). build.ps1 embeds PRWatch.exe.
-// PRWatchSetup.exe shows a standard wizard: install folder, desktop shortcut, start at sign-in, optional GitHub/GitLab CLIs.
-// The copy it leaves as Uninstall.exe removes PR Watch with "/uninstall". "/quiet" takes the defaults (on an upgrade, the choices
+// PR Watch's installer and uninstaller, per user (no admin rights unless the folder needs them). It is part of PRWatch.exe, and copies it:
+// PRWatchSetup.exe is that same file, whose name asks for the installer. No program is embedded in another, as up to 0.7.0.
+// It shows a standard wizard: install folder, desktop shortcut, start at sign-in, optional GitHub/GitLab CLIs.
+// "PRWatch.exe /uninstall" removes PR Watch. "/quiet" takes the defaults (on an upgrade, the choices
 // made last time) and asks nothing.
 using System;
 using System.Collections.Generic;
@@ -8,7 +9,6 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -26,8 +26,13 @@ static class Setup
 
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
-    [STAThread]
-    static int Main(string[] args)
+    // exe: its path, as downloaded: a browser may have made it "PRWatchSetup (1).exe".
+    public static bool Asked(string exe, string[] args)
+    {
+        return args.Contains("/uninstall") || Path.GetFileName(exe).StartsWith("PRWatchSetup", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static int Run(string[] args)
     {
         SetProcessDPIAware();
         Application.EnableVisualStyles();
@@ -82,14 +87,11 @@ static class Setup
         say("Copying files…");
         try { Directory.CreateDirectory(dir); }
         catch (UnauthorizedAccessException) { throw new InvalidOperationException("Windows does not let you write to " + dir + ". Pick a folder in your user profile, or run Setup as administrator."); }
-        string exe = Path.Combine(dir, "PRWatch.exe"), uninstaller = Path.Combine(dir, "Uninstall.exe");
+        string exe = Path.Combine(dir, "PRWatch.exe");
         try
         {
-            using (Stream app = Assembly.GetExecutingAssembly().GetManifestResourceStream("PRWatch.exe"))
-            using (FileStream file = File.Create(exe))
-                app.CopyTo(file);
-            string self = Path.GetFullPath(Application.ExecutablePath);
-            if (!string.Equals(self, uninstaller, StringComparison.OrdinalIgnoreCase)) File.Copy(self, uninstaller, true);
+            File.WriteAllBytes(exe, File.ReadAllBytes(Application.ExecutablePath)); // its content only: Windows' "downloaded" mark is for the file the user ran
+            File.Delete(Path.Combine(dir, "Uninstall.exe")); // up to 0.7.0
         }
         catch (UnauthorizedAccessException) { throw new InvalidOperationException("Windows does not let you write to " + dir + ". Pick a folder in your user profile, or run Setup as administrator."); }
         string old = InstalledDir(); // a previous version elsewhere: its files go, the folder too if nothing else is in it
@@ -113,9 +115,9 @@ static class Setup
             key.SetValue("DisplayIcon", exe);
             key.SetValue("InstallLocation", dir);
             key.SetValue("URLInfoAbout", "https://sunlayggx.github.io/PRWatch/");
-            key.SetValue("UninstallString", "\"" + uninstaller + "\" /uninstall");
-            key.SetValue("QuietUninstallString", "\"" + uninstaller + "\" /uninstall /quiet");
-            key.SetValue("EstimatedSize", (int)((new FileInfo(exe).Length + new FileInfo(uninstaller).Length) / 1024), RegistryValueKind.DWord);
+            key.SetValue("UninstallString", "\"" + exe + "\" /uninstall");
+            key.SetValue("QuietUninstallString", "\"" + exe + "\" /uninstall /quiet");
+            key.SetValue("EstimatedSize", (int)(new FileInfo(exe).Length / 1024), RegistryValueKind.DWord);
             key.SetValue("NoModify", 1);
             key.SetValue("NoRepair", 1);
         }
@@ -149,6 +151,8 @@ static class Setup
 
     static void Uninstall(bool quiet)
     {
+        string dir = InstalledDir(); // not where this one runs: it may be a copy elsewhere
+        if (dir == null) throw new InvalidOperationException("PR Watch is not installed.");
         if (!quiet && MessageBox.Show("Remove PR Watch from your computer?", Title, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
         StopApp();
         File.Delete(StartMenuLink);
@@ -161,19 +165,18 @@ static class Setup
             try { Directory.Delete(Data, true); }
             catch (Exception) { }
         if (!quiet) MessageBox.Show("PR Watch was removed.", Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
-        // This uninstaller runs from the install folder: a detached cmd deletes our files after we exit, and the folder if then empty.
-        string dir = Path.GetDirectoryName(Path.GetFullPath(Application.ExecutablePath));
+        // It runs from the install folder: a detached cmd deletes our files after we exit, and the folder if then empty.
         Process.Start(new ProcessStartInfo("cmd.exe", "/c ping -n 3 127.0.0.1 >nul & del /f /q \"" + Path.Combine(dir, "PRWatch.exe") + "\" \""
-            + Path.Combine(dir, "PRWatch.exe.old") + "\" \"" + Path.Combine(dir, "Uninstall.exe") + "\" & rd \"" + dir + "\"") { CreateNoWindow = true, UseShellExecute = false });
+            + Path.Combine(dir, "PRWatch.exe.old") + "\" \"" + Path.Combine(dir, "Uninstall.exe") + "\" & rd \"" + dir + "\"") { CreateNoWindow = true, UseShellExecute = false, WorkingDirectory = Path.GetTempPath() }); // not in the folder it removes
     }
 
     static void StopApp()
     {
-        int session = Process.GetCurrentProcess().SessionId;
+        int session = Process.GetCurrentProcess().SessionId, self = Process.GetCurrentProcess().Id;
         foreach (Process p in Process.GetProcessesByName("PRWatch"))
             using (p)
             {
-                if (p.SessionId != session) continue; // another signed-in user's copy
+                if (p.SessionId != session || p.Id == self) continue; // another signed-in user's copy, or this uninstaller
                 try { p.Kill(); p.WaitForExit(5000); }
                 catch (InvalidOperationException) { } // already exited
                 catch (System.ComponentModel.Win32Exception) { }

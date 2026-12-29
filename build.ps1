@@ -1,4 +1,4 @@
-# Builds build\PRWatch.exe (the app, for updates) and dist\PRWatchSetup.exe (installer + uninstaller) with the C# compiler
+# Builds build\PRWatch.exe (the app, its installer and its uninstaller) and copies it to dist\PRWatchSetup.exe, with the C# compiler
 # built into Windows (.NET Framework 4.x). No SDK, no package.
 $ErrorActionPreference = 'Stop'
 $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
@@ -76,10 +76,10 @@ $w.Flush()
 
 $app = Join-Path $build 'PRWatch.exe'
 & $csc /nologo /target:winexe /optimize+ "/lib:$wpf" /r:PresentationFramework.dll /r:PresentationCore.dll /r:WindowsBase.dll /r:System.Xaml.dll `
-    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Security.dll /r:UIAutomationClient.dll /r:UIAutomationTypes.dll `
+    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Security.dll /r:Microsoft.CSharp.dll /r:UIAutomationClient.dll /r:UIAutomationTypes.dll `
     "/win32icon:$ico" "/resource:$(Join-Path $build 'icon32.png'),icon32.png" "/resource:$(Join-Path $build 'icon256.png'),icon256.png" `
     "/out:$app" (Join-Path $PSScriptRoot 'PRWatch.cs') (Join-Path $PSScriptRoot 'Ui.cs') (Join-Path $PSScriptRoot 'Diff.cs') (Join-Path $PSScriptRoot 'Viewer.cs') `
-    (Join-Path $PSScriptRoot 'Chat.cs') (Join-Path $PSScriptRoot 'Checks.cs') (Join-Path $PSScriptRoot 'Demo.cs') $info
+    (Join-Path $PSScriptRoot 'Chat.cs') (Join-Path $PSScriptRoot 'Checks.cs') (Join-Path $PSScriptRoot 'Demo.cs') (Join-Path $PSScriptRoot 'Setup.cs') $info
 if ($LASTEXITCODE) { throw 'App build failed.' }
 $log = Join-Path $build 'selftest.txt'
 $test = Start-Process $app '/selftest' -Wait -PassThru -RedirectStandardOutput $log
@@ -87,7 +87,5 @@ Get-Content $log
 if ($test.ExitCode) { throw 'Self-test failed.' }
 
 $setup = Join-Path $dist 'PRWatchSetup.exe'
-& $csc /nologo /target:winexe /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll "/win32icon:$ico" `
-    "/resource:$app,PRWatch.exe" "/out:$setup" (Join-Path $PSScriptRoot 'Setup.cs') $info
-if ($LASTEXITCODE) { throw 'Setup build failed.' }
+Copy-Item $app $setup -Force # the same file: its name makes it the installer (Setup.Asked)
 Write-Host "Built $app and $setup"

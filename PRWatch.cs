@@ -3246,6 +3246,8 @@ static class SelfTest
         string stepPrompt = Reviewer.FirstMessage(web, new Pr { Kind = "github", IsAuthor = true, Url = mineToFix.Url }, "pipeline", "", true, null, false, new CiStep { Group = "CI", Name = "test", Note = "timed out", File = @"C:\t\a.log" });
         check(stepPrompt.StartsWith(Reviewer.PipelineStart + "my pull request: ") && stepPrompt.Contains("The step: CI > test (timed out)\nWhat it wrote is in C:\\t\\a.log.") && stepPrompt.Contains("Do not commit or push")
             && Reviewer.PipelinePrompt(web, new Pr { Kind = "github" }, new CiStep { Name = "x", NoLog = "why." }, false).Contains("could not read its log: why. Read it") && !Reviewer.AsksReview(stepPrompt) && Reviewer.AsksReview("Again"), "pipeline prompt");
+        check(Setup.Asked(@"C:\d\PRWatchSetup.exe", new string[0]) && Setup.Asked(@"C:\d\prwatchsetup (1).exe", new[] { "/quiet" }) && Setup.Asked(@"C:\p\PRWatch.exe", new[] { "/uninstall", "/quiet" })
+            && !Setup.Asked(@"C:\PRWatchSetup\PRWatch.exe", new[] { "/tray" }), "when it is the installer");
         ChecksTest.Run(check);
         DiffTest.Run(check);
         ChatTest.Run(check);

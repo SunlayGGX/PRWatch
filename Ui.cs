@@ -29,6 +29,7 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        if (Setup.Asked(App.Exe, args)) return Setup.Run(args);
         Claude.Clean();
         if (args.Contains("/selftest")) return SelfTest.Run();
         if (args.Length == 2 && args[0] == "/poll") return PollCommand(args[1]);
