@@ -271,7 +271,7 @@ draws the panel and the PR viewer with sample data to `panel.png`, `settings.png
 same sample data, on a site that is only in memory (it can run next to the real one; a new commit arrives after 50 seconds, and a
 comment that says "refuse me" is refused).
 
-## Limits (1.0.0)
+## Limits (1.1.0)
 
 - Bitbucket Server / Data Center is not read through its API (Claude can read it).
 - First 50 open pull requests per GitHub repository, 100 per GitLab project.
