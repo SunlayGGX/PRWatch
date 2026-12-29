@@ -128,6 +128,17 @@ class Draft
     public bool SetsDraft { get { return Kind == "draft" || Kind == "ready"; } }
     public bool OldSide { get { return To != null && To.Kind == '-'; } }
 
+    // What it does, in a few words. on: the discussion it is about, or null.
+    public string Name(Discussion on)
+    {
+        if (SetsDraft) return Kind == "draft" ? "Mark as draft" : "Mark ready for review";
+        int line = To == null ? 0 : OldSide ? To.Old : To.New;
+        if (Kind == "comment") return "Comment on " + (Path == null ? "the pull request" : Path + (line > 0 ? ":" + line : ""));
+        if (Kind == "edit") return "New text of your comment";
+        string whose = on == null ? "a comment" : on.Notes[0].Edit != null ? "your comment" : on.Notes[0].Who + "'s comment";
+        return (Kind == "reply" ? "Reply to " : Kind == "resolve" ? "Resolve " : "Reopen ") + whose;
+    }
+
     public void Failed(string why, bool maybeDone)
     {
         Sending = false;
@@ -894,6 +905,10 @@ static class DiffTest
         var state = new Kept { Drafts = new List<Draft> { new Draft { Kind = "draft" }, new Draft { Kind = "ready" } } };
         state.Refresh(new PrDetails { Draft = true });
         check(state.Drafts.Single().Kind == "ready", "a draft change with nothing left to do");
+        var sam = new Discussion { Notes = new List<Note> { new Note { Who = "Sam" } } };
+        check(new Draft { Path = "a.cs", To = new DiffLine { Kind = '-', Old = 7, New = 9 } }.Name(null) == "Comment on a.cs:7" && new Draft().Name(null) == "Comment on the pull request"
+            && new Draft { Kind = "reopen" }.Name(sam) == "Reopen Sam's comment" && new Draft { Kind = "reply" }.Name(null) == "Reply to a comment"
+            && new Draft { Kind = "resolve" }.Name(new Discussion { Notes = new List<Note> { new Note { Who = "Me", Edit = "n1" } } }) == "Resolve your comment" && state.Drafts[0].Name(null) == "Mark ready for review", "what waits, by name");
         kept.Drafts[0].Failed("x", true);
         kept.Drafts[2].Failed("x", true);
         check(!kept.Drafts[0].Unsure && kept.Drafts[2].Unsure && ApiException.MaybeDone(new ApiException(0, "timeout")) && ApiException.MaybeDone(new ApiException(502, "x"))

@@ -918,6 +918,45 @@ class Viewer : Window
 
     async void Push(bool automatic) { await main.Push(pr, automatic); }
 
+    // Gives up what waits for a push: all of it, or what stays ticked.
+    void Discard()
+    {
+        List<Draft> all = kept.Drafts.Where(d => !d.Unfinished).ToList();
+        var gone = new HashSet<Draft>(all);
+        Dialog ask = null;
+        Action count = () => { ask.Buttons[0].Content = "Discard " + gone.Count; ask.Buttons[0].IsEnabled = gone.Count > 0; };
+        var list = new StackPanel();
+        foreach (Draft one in all)
+        {
+            Draft d = one;
+            Discussion on = details.Discussions.FirstOrDefault(x => x.Id == d.On);
+            string said = Regex.Replace(d.Text ?? (on == null ? "" : on.Notes[0].Text) ?? "", @"\s+", " ").Trim();
+            TextBlock name = Ui.Para(d.Name(on), null, 12.5);
+            if (d.Unsure) name.Inlines.Add(new System.Windows.Documents.Run("  may be on the site already: it stays there") { Foreground = Ui.Yellow });
+            if (said.Length > 0)
+            {
+                name.Inlines.Add(new System.Windows.Documents.LineBreak());
+                name.Inlines.Add(new System.Windows.Documents.Run(said.Length > 140 ? said.Substring(0, 140) + "…" : said) { Foreground = Ui.Sub });
+            }
+            CheckBox tick = Tick(null, null, true, yes => { if (yes) gone.Add(d); else gone.Remove(d); count(); });
+            name.MaxWidth = 385; // else it does not wrap in a tick box
+            tick.Content = name;
+            tick.Focusable = true;
+            tick.Margin = new Thickness(0, 3, 0, 3);
+            list.Children.Add(tick);
+        }
+        var content = new StackPanel();
+        content.Children.Add(Ui.Para("Only on this PC so far. What stays ticked is deleted for good; nothing changes on the site."));
+        content.Children.Add(new ScrollViewer { Content = list, MaxHeight = 340, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 6, 0, 0) });
+        ask = new Dialog(this, "Discard what is not pushed?", content, "Discard", "Cancel");
+        count();
+        ask.ShowDialog();
+        if (ask.Choice != 0) return;
+        if (main.Pushing(pr)) { Say("Too late: your changes are being pushed."); return; }
+        kept.Drafts.RemoveAll(gone.Contains);
+        Changed();
+    }
+
     public void Finish(Editor e, bool save)
     {
         editors.Remove(e);
@@ -1975,6 +2014,12 @@ class Viewer : Window
         {
             Button push = Plain(pushing ? "Pushing…" : kept.ToPush == 0 ? "Nothing to push" : "Push " + kept.ToPush, "Sends your comments, replies, resolutions and draft changes to " + Repo.Parse(pr.Watch).Site, () => Push(false));
             push.IsEnabled = kept.ToPush > 0 && !pushing && details != null;
+            if (kept.ToPush > 0)
+            {
+                Button discard = Plain("Discard…", "Gives up what is not pushed yet: all of it, or what you choose", Discard);
+                discard.IsEnabled = push.IsEnabled;
+                put(discard);
+            }
             if (kept.ToPush > 0) push.Style = (Style)FindResource("Primary");
             put(push);
         }
@@ -2664,10 +2709,10 @@ class Viewer : Window
         else if (alone && d.Kind != "comment") { TextBlock reply = Ui.T(d.Kind == "reply" ? "Reply" : "New text of a comment that is gone from the site", 12, Ui.Sub); reply.Margin = new Thickness(10, 0, 0, 0); head.Children.Add(reply); }
         if (d.To != null && d.Sha != details.Head) { TextBlock old = Ui.T("The code changed since you wrote it: it goes on the version it is about.", 12, Ui.Sub); old.Margin = new Thickness(10, 0, 0, 0); head.Children.Add(old); }
         body.Children.Add(head);
-        if (d.Error != null) body.Children.Add(Ui.Para("Could not be pushed: " + d.Error + (d.Unsure ? " It may be on the site all the same: look there, then delete it here or say it is not." : ""), Ui.Red, 12));
+        if (d.Error != null) body.Children.Add(Ui.Para("Could not be pushed: " + d.Error + (d.Unsure ? " It may be on the site all the same: look there, then discard it here or say it is not." : ""), Ui.Red, 12));
         body.Children.Add(markdown.Render(d.Text));
         var foot = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 0) };
-        Button edit = Plain("Edit", null, () => { if (alone && d.Path != null && f != null) Show(f); Write(d, false, "Comment"); }), drop = Plain("Delete", null, () => { kept.Drafts.Remove(d); Changed(); });
+        Button edit = Plain("Edit", null, () => { if (alone && d.Path != null && f != null) Show(f); Write(d, false, "Comment"); }), drop = Plain("Discard", "It is only on this PC: it goes for good", () => { kept.Drafts.Remove(d); Changed(); });
         Button absent = Plain("Not on the site", "It can be pushed again", () => { d.Unsure = false; d.Error = null; Changed(); });
         foreach (Button b in d.Unsure ? new[] { absent, edit, drop } : d.Kind == "edit" ? new[] { drop } : new[] { edit, drop })
         {

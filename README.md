@@ -143,8 +143,8 @@ which one needs you.
   allow by themselves is asked in the chat (*Allow*, *Refuse*). It is not a report: nothing of it shows on the *Claude* page.
 - **Draft**: marked before the title. *Mark ready for review* or *Mark as draft* on yours, pushed as the rest.
 - **Push**: comments, replies, resolves and draft changes wait on this PC, marked *Not pushed*, until you click **Push**, or go at once with *Push
-  automatically* (in the viewer, or Settings). What the site refuses stays, with the reason. Approving or requesting changes pushes
-  them first, and does nothing if one is refused.
+  automatically* (in the viewer, or Settings). **Discard…** next to it gives up what waits, all of it or what you leave ticked. What the
+  site refuses stays, with the reason. Approving or requesting changes pushes them first, and does nothing if one is refused.
 - **Header**: how many commits the branch is behind its target, *Sync* and *Merge* on yours, *Approve or request changes* on others',
   the chain that copies the link, and *Actions*: the rest of the panel's right-click menu.
 - It reads the site again every 5 minutes while open (Settings > PR viewer), and on F5. Keys: V viewed and next file, J/K files, N/P comments, C comment,
