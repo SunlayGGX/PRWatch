@@ -48,6 +48,7 @@ class Pr
     public int Number, Unresolved;
     public int Behind = -1; // commits its target branch has and its own does not; -1: unknown
     public DateTime Created, Updated, ClosedAt;
+    public DateTime Pushed; // the last commits someone else than the user pushed; as far as needed to know if they came after the user's review (Look.Reviewed)
     public bool Draft, SameRepo = true, IsAuthor, IsReviewer, HasReviewers, Approved, ChangesRequested, MyApproved, MyChanges, Conflicts, Mergeable;
     public bool TakenOver; // someone else's, and the user lets PR Watch change it all the same: Settings.TakesOver
     public List<Ev> Events = new List<Ev>();
@@ -548,15 +549,15 @@ class GitHubRepo : Repo
     const string PrQuery = @"query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
   viewerDefaultMergeMethod
   pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes {
-    number title url isDraft createdAt updatedAt headRefName baseRefName isCrossRepository mergeable reviewDecision
+    number title url isDraft createdAt updatedAt headRefName headRefOid baseRefName isCrossRepository mergeable reviewDecision
     author { login avatarUrl(size: 32) ... on User { name } }
     assignees(first: 10) { nodes { login name avatarUrl(size: 32) } }
     reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login name avatarUrl(size: 32) } } } }
     latestOpinionatedReviews(first: 20) { nodes { author { login avatarUrl(size: 32) ... on User { name } } state } }
-    reviews(last: 30) { nodes { author { login avatarUrl(size: 32) ... on User { name } } state submittedAt bodyText url } }
+    reviews(last: 30) { nodes { author { login avatarUrl(size: 32) ... on User { name } } state submittedAt bodyText url commit { oid } } }
     comments(last: 30) { nodes { author { login } createdAt bodyText url } }
     reviewThreads(first: 50) { nodes { isResolved comments(first: 20) { nodes { author { login } createdAt bodyText url } } } }
-    commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+    commits(last: 1) { nodes { commit { committedDate author { user { login } } statusCheckRollup { state } } } }
   } } } }";
 
     // id: a node id, as $id. GitHub ignores the variables a query does not declare.
@@ -671,7 +672,14 @@ class GitHubRepo : Repo
         string decision = J.S(n, "reviewDecision"); // null when the repository requires no review
         p.ChangesRequested = decision == "CHANGES_REQUESTED" || (decision == null && changes);
         p.Approved = decision == "APPROVED" || (decision == null && approved && !changes);
-        string rollup = J.S(J.L(n, "commits.nodes").FirstOrDefault(), "commit.statusCheckRollup.state");
+        object last = J.At(J.L(n, "commits.nodes").FirstOrDefault(), "commit"), mine = J.L(n, "reviews.nodes").LastOrDefault(r => J.S(r, "author.login") == me && J.S(r, "submittedAt") != null);
+        if (J.S(last, "author.user.login") != me) // shortcut: the user's own last commit hides those of others before it; read more commits if that matters
+        {
+            // GitHub does not tell when a commit was pushed, only when it was made. It tells which one a review was about: when it is no longer the last, the last came after.
+            DateTime made = J.T(last, "committedDate"), next = J.T(mine, "submittedAt").AddSeconds(1);
+            p.Pushed = mine == null ? made : J.S(mine, "commit.oid") == J.S(n, "headRefOid") ? DateTime.MinValue : made > next ? made : next;
+        }
+        string rollup = J.S(last, "statusCheckRollup.state");
         p.Ci = rollup == null ? "none" : rollup == "SUCCESS" ? "success" : rollup == "PENDING" || rollup == "EXPECTED" ? "pending" : "failed";
         string mergeable = J.S(n, "mergeable"); // UNKNOWN while GitHub computes it
         p.Conflicts = mergeable == "CONFLICTING";
@@ -937,7 +945,7 @@ class GitLabRepo : Repo
         }
         catch (ApiException e) { if (e.Status != 404) throw; } // older GitLab: no review states
         var general = new List<KeyValuePair<Ev, Comment>>();
-        foreach (object d in J.L(Api.Get(mr + "/discussions?per_page=100"), null))
+        foreach (object d in Pages(mr + "/discussions"))
         {
             object[] notes = J.L(d, "notes").ToArray();
             Func<object, Comment> comment = n => Comment.Of(J.S(n, "author.name"), J.S(n, "body"), p.Url + "#note_" + J.S(n, "id"));
@@ -949,6 +957,7 @@ class GitLabRepo : Repo
             foreach (object n in notes)
             {
                 string body = J.S(n, "body") ?? "";
+                if (J.B(n, "system") && Regex.IsMatch(body, @"^added \d+ commits?\b") && J.S(n, "author.username") != me && J.T(n, "created_at") > p.Pushed) p.Pushed = J.T(n, "created_at");
                 string kind = !J.B(n, "system") ? "comment" : body.StartsWith("approved") ? "approve" : body.StartsWith("requested changes") ? "changes" : null;
                 if (kind == null) continue;
                 Ev e = Event(J.S(n, "author.username"), J.S(n, "author.name"), kind, J.T(n, "created_at"));
@@ -1210,6 +1219,8 @@ class BitbucketRepo : Repo
             p.Events.Add(Event(J.S(c, "user.uuid"), J.S(c, "user.display_name"), "comment", J.T(c, "created_on")));
         }
         p.Place(me);
+        if (p.Group() == "assigned" && !p.MyApproved && Look.Reviewed(p)) // else nothing depends on it: one call less
+            p.Pushed = LastPush(Pages(pr + "/activity?pagelen=50&fields=next,values.update.date,values.update.author.uuid,values.update.source.commit.hash"), me, Notify.Newest(p.Events.Where(e => e.Who == me)));
         if (p.Group() != null)
             try
             {
@@ -1228,6 +1239,19 @@ class BitbucketRepo : Repo
             p.Mergeable = !p.Conflicts && (p.Ci == "success" || p.Ci == "none") && !p.Draft;
         }
         return p;
+    }
+
+    // When someone else than me last pushed, after since; else DateTime.MinValue. activity: newest first. Its updates are also new titles or reviewers: a push changes the commit.
+    public static DateTime LastPush(IEnumerable<object> activity, string me, DateTime since)
+    {
+        object later = null;
+        foreach (object u in activity.Select(a => J.At(a, "update")).Where(u => u != null))
+        {
+            if (later != null && J.S(later, "source.commit.hash") != J.S(u, "source.commit.hash") && J.S(later, "author.uuid") != me) return J.T(later, "date");
+            if (J.T(u, "date") <= since) break;
+            later = u;
+        }
+        return DateTime.MinValue;
     }
 
     public override string StateOf(int number)
@@ -1649,7 +1673,7 @@ static class Claude
     {
         string prompt = "You are the background reader of PR Watch. Repository: " + r.Url + " (" + r.Site + "). Read only: never comment, approve, "
             + "merge or change anything.\n" + How + "\n\nReport the signed-in account (its login or username) as \"me\", then every OPEN pull/merge "
-            + "request with: number, title, url, source and target branch, author (login), createdAt and updatedAt (ISO 8601), draft, reviewers "
+            + "request with: number, title, url, source and target branch, author (login), createdAt and updatedAt (ISO 8601), pushedAt (ISO 8601: when someone other than me last pushed commits to it, empty if you cannot tell), draft, reviewers "
             + "(logins of requested reviewers, assignees other than the author, and anyone who reviewed), approved (approved enough to merge), "
             + "changesRequested (a reviewer currently requests changes), myApproved and myChangesRequested (the same, by me), ci (success, "
             + "pending, failed or none, for the latest commit), conflicts, behind (how many commits the target branch has that the source branch does not, -1 if you cannot tell), unresolved (open review threads, plus general comments by others after which the author wrote nothing), threads (for each of those: "
@@ -1658,7 +1682,7 @@ static class Claude
             + (before.Count == 0 ? "" : "These were open last time: " + string.Join(", ", before.Select(p => p.Number)) + ". For each one not open "
             + "anymore, report its state: merged or declined.\n")
             + "\nAnswer with this JSON only, nothing else:\n{\"me\":\"login\",\"prs\":[{\"number\":1,\"title\":\"\",\"url\":\"\",\"source\":\"\",\"target\":\"\","
-            + "\"author\":\"\",\"createdAt\":\"\",\"updatedAt\":\"\",\"draft\":false,\"reviewers\":[],\"approved\":false,\"changesRequested\":false,"
+            + "\"author\":\"\",\"createdAt\":\"\",\"updatedAt\":\"\",\"pushedAt\":\"\",\"draft\":false,\"reviewers\":[],\"approved\":false,\"changesRequested\":false,"
             + "\"myApproved\":false,\"myChangesRequested\":false,\"ci\":\"none\",\"conflicts\":false,\"behind\":0,\"unresolved\":0,\"threads\":[{\"who\":\"\",\"text\":\"\",\"url\":\"\"}],\"events\":[{\"who\":\"\",\"kind\":\"comment\","
             + "\"at\":\"\"}]}],\"closed\":[{\"number\":1,\"state\":\"merged\"}]}";
         object o = Json(Ask(prompt, 15));
@@ -1674,6 +1698,7 @@ static class Claude
             p.Author = p.AuthorName = J.S(x, "author");
             p.Created = J.T(x, "createdAt");
             p.Updated = J.T(x, "updatedAt");
+            p.Pushed = J.T(x, "pushedAt");
             p.Draft = J.B(x, "draft");
             p.ChangesRequested = J.B(x, "changesRequested");
             p.Approved = J.B(x, "approved") && !p.ChangesRequested;
@@ -2759,12 +2784,12 @@ static class Look
         return any.Any(all => all.All(t => text.IndexOf(t, StringComparison.OrdinalIgnoreCase) >= 0));
     }
 
-    // Approved; or commented or requested changes, and the author has not answered since.
+    // Approved; or commented or requested changes, and since then the author has not answered and no commits came in.
     public static bool Reviewed(Pr p)
     {
         if (p.MyApproved) return true;
         DateTime mine = Notify.Newest(p.Events.Where(e => e.Who == p.Me)), author = Notify.Newest(p.Events.Where(e => e.Who == p.Author));
-        return (p.MyChanges || mine > DateTime.MinValue) && author <= mine;
+        return (p.MyChanges || mine > DateTime.MinValue) && author <= mine && p.Pushed <= mine;
     }
 
     // Waits for you, as the stale popup sees it: yours when it is your turn, one you review while your review is awaited. Drafts never.
@@ -3040,6 +3065,16 @@ static class SelfTest
         check(asAlice.AuthorName == "Alice A" && asAlice.Avatar == "https://x/a", "github author name and avatar");
         check(asBob.Threads.Count == 1 && asBob.Threads[0].Who == "bob" && asBob.Threads[0].Text == "Typo here" && asBob.Threads[0].Url == "u#r1", "github open threads");
         check(string.Join(",", asAlice.Reviewers.Select(v => v.Who + ":" + v.Verdict)) == "bob:,carol:approve", "github reviewers and their verdicts");
+        // bob reviewed commit oid at 11:20 and alice wrote nothing since; the last commit, h2, was made by who at that time.
+        Func<string, string, string, string> since = (oid, who, made) => Look.Icon(gh.Read(J.Parse(node.Replace("{\"author\":{\"login\":\"alice\"},\"createdAt\":\"2026-01-01T11:30:00Z\"}", "").Replace("\"number\":7,", "\"number\":7,\"headRefOid\":\"h2\",")
+            .Replace("\"submittedAt\":\"2026-01-01T11:00:00Z\"", "\"submittedAt\":\"2026-01-01T11:20:00Z\",\"commit\":{\"oid\":\"" + oid + "\"}")
+            .Replace("{\"commit\":{\"status", "{\"commit\":{\"committedDate\":\"2026-01-01T" + made + ":00Z\",\"author\":{\"user\":{\"login\":\"" + who + "\"}},\"status")), "bob", "SQUASH"));
+        check(since("h2", "alice", "11:00") == "reviewed" && since("h1", "alice", "11:50") == "pending" && since("h1", "alice", "09:00") == "pending" && since("h1", "bob", "11:50") == "reviewed", "github commits after a review");
+        Func<string, string, string, object> update = (at, who, hash) => J.Parse("{\"update\":{\"date\":\"2026-01-01T" + at + ":00+00:00\",\"author\":{\"uuid\":\"" + who + "\"},\"source\":{\"commit\":{\"hash\":\"" + hash + "\"}}}}");
+        object opened = update("10:00", "au", "h1"), noPush = J.Parse("{}"); // {}: a comment or an approval
+        Func<object[], string> pushedAt = activity => BitbucketRepo.LastPush(activity, "me", new DateTime(2026, 1, 1, 11, 0, 0, DateTimeKind.Utc)).ToString("HH:mm", CultureInfo.InvariantCulture);
+        check(pushedAt(new[] { update("13:00", "me", "h3"), noPush, update("12:30", "au", "h2"), update("12:00", "au", "h2"), opened }) == "12:00" && pushedAt(new[] { update("12:00", "au", "h1"), opened }) == "00:00"
+            && pushedAt(new[] { update("12:00", "me", "h2"), opened }) == "00:00" && pushedAt(new[] { noPush, update("10:30", "au", "h2"), opened }) == "00:00", "bitbucket commits after a review");
         // bob writes a general comment, which nobody can resolve: open until alice writes after it.
         const string said = "]},\"comments\":{\"nodes\":["; // the general ones, after the reviews
         Func<string, Pr> after = more => gh.Read(J.Parse(node.Replace(said, said + more)), "alice", "SQUASH");
@@ -3064,6 +3099,9 @@ static class SelfTest
         var r2 = new Pr { Author = "au", AuthorName = "Au", Me = "me", IsReviewer = true, HasReviewers = true, Created = t0, Updated = t0 };
         r2.Events.Add(new Ev { Who = "me", Kind = "comment", At = t0.AddMinutes(1) });
         check(Look.Icon(r2) == "reviewed", "commented is reviewed");
+        r2.Pushed = t0.AddMinutes(2);
+        check(Look.Icon(r2) == "pending", "new commits ask for review again");
+        r2.Pushed = t0;
         Notify.Seed(r2, t0.AddMinutes(2));
         r2.Events.Add(new Ev { Who = "au", Kind = "comment", At = t0.AddMinutes(5) });
         check(Notify.Check(r2, s, t0.AddMinutes(6)) == "Au replied to your review", "reply told");

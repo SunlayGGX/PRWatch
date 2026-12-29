@@ -168,7 +168,7 @@ Pull requests you wrote:
 - yellow: no verdict yet. Red: changes requested.
 
 Pull requests you review: white while your review is awaited, green once you approved, commented or requested changes (white again
-when the author answers you).
+when the author answers you, or when commits you did not push come in; an approval stays green, as it still counts on the site).
 
 A red warning sign under the icon: the pull request conflicts with its target branch (on yours, **Right-click > Ask Claude to
 resolve conflicts**). Bitbucket is checked for conflicts on the pull requests you wrote, or unlocked, only.
